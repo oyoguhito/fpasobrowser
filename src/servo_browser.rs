@@ -54,6 +54,8 @@ const SCREENSHOT_CALLBACK_WAIT_STEPS: usize = 60;
 const UNPAINTED_FRAME_RETRIES: usize = 3;
 const UNPAINTED_FRAME_RETRY_INTERVAL: Duration = Duration::from_millis(60);
 
+pub const ENGINE_DISPLAY_NAME: &str = "Servo";
+
 #[derive(Default)]
 struct PageSignals {
     frame_serial: AtomicUsize,

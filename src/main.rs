@@ -21,8 +21,14 @@ use std::{
 use url::Url;
 
 mod app;
+#[cfg(feature = "cef-engine")]
+#[path = "cef_browser.rs"]
+mod browser;
+#[cfg(all(not(feature = "cef-engine"), feature = "servo-engine"))]
 #[path = "servo_browser.rs"]
 mod browser;
+#[cfg(not(any(feature = "cef-engine", feature = "servo-engine")))]
+compile_error!("enable either the cef-engine or servo-engine feature");
 mod input;
 mod terminal;
 
@@ -151,6 +157,12 @@ fn print_runtime_doctor() -> Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "fpasobrowser doctor")?;
     writeln!(stdout, "version: {}", version_info())?;
+    #[cfg(feature = "cef-engine")]
+    writeln!(
+        stdout,
+        "engine: Chromium/CEF sidecar (requires matching staged CEF runtime)"
+    )?;
+    #[cfg(not(feature = "cef-engine"))]
     writeln!(
         stdout,
         "engine: embedded Servo (no external browser required)"

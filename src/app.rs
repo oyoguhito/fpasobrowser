@@ -1,6 +1,7 @@
 use crate::{
     browser::{
         BrowserClient, BrowserOptions, CloseTabOutcome, LinkHintOutcome, PageState, TabInfo,
+        ENGINE_DISPLAY_NAME,
     },
     input::{self, BrowserModifier, BrowserModifiers, Command, InputMode},
     render::{
@@ -495,7 +496,10 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
     };
     let mut state = PageState::new(url);
     let mut size = settled_initial_terminal_size(&terminal).await?;
-    terminal.status(size.rows, "fpasobrowser: starting embedded Servo...")?;
+    terminal.status(
+        size.rows,
+        &format!("fpasobrowser: starting {ENGINE_DISPLAY_NAME}..."),
+    )?;
     terminal.flush()?;
     let mut browser_options = options.browser.clone();
     browser_options.terminal_cell_pixels = renderer.terminal_cell_pixels();
@@ -527,7 +531,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
         BrowserClient::launch(size, browser_options.clone(), state.url.clone()),
     )
     .await
-    .context("embedded Servo launch timed out")??;
+    .context("embedded browser launch timed out")??;
     diagnostics.record("RECV engine launch ok");
     if browser_options.debug {
         eprintln!(

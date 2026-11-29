@@ -42,6 +42,25 @@ source checkoutではplatformごとのlauncherを使います。
 PowerShellではcurrent directoryを自動検索しないため、`fpasobrowser.cmd`ではなく
 先頭に`./`相当の`.\`を付けて実行してください。
 
+## Chromium/CEF 移行preview
+
+現在のrelease既定engineはembedded Servoのままです。一方、非保守のRust CEF bindingを
+使用せず、CEF native sidecarを使うChromium pathを検証できます。Linuxではmatching CEF hostを
+build・stageしてから、`cef-engine` featureでRust terminal UIを起動します。
+
+```sh
+bash scripts/test-cef-host.sh
+FPASOBROWSER_CEF_HOST="$PWD/target/cef-host/bin/fpasobrowser-cef-host" \
+  cargo run --no-default-features --features cef-engine -- \
+  --backend kitty examples/interaction.html
+```
+
+`--capture-only --dump-screenshot frame.png` は同じ Rust → CEF → terminal frame
+変換をnon-interactiveに確認できます。このpreviewでは実際のChromium frame、mouse、scroll、
+text、named keyを転送します。multi-tab/popup lifecycle、link hint overlay、Windows/macOS/Linuxの
+release artifact stagingは既定化前に引き続き実装・検証中です。native runtimeとnoticeの要件は
+[engine/cef/README.md](engine/cef/README.md)を確認してください。
+
 ## sourceから導入してbuildする
 
 source checkoutでは、OSに必要なbuild toolを導入してlocal debug binaryを毎回更新する

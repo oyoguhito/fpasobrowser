@@ -37,12 +37,44 @@ and `CREDITS.html` files. Do not mix SDK versions: CEF requires the C++ wrapper
 and `libcef` to share an API hash.
 
 On Linux, `bash scripts/test-cef-host.sh` performs all of the above against a
-local HTML fixture and checks that CEF returned an off-screen BMP frame. The
+local HTML fixture and checks that CEF returned a non-blank off-screen BMP
+frame. The
 host intentionally uses CEF's windowless compositor rather than Chromium's
 separate `--headless` compositor: current Linux CEF builds can load a document
 in `--headless` mode without ever delivering `CefRenderHandler::OnPaint`.
 Use `--cache-path <absolute-directory>` to select an isolated Chromium profile;
 the future Rust launcher will provide a per-user persistent path.
+
+## Native-host protocol
+
+`fpasobrowser-cef-host --serve-stdio` exposes the first revision of the
+sidecar protocol on standard input/output. Diagnostics remain on standard
+error, so standard output is safe to parse. Each request is a single UTF-8
+line with tab-separated fields:
+
+```text
+<request-id>\t<command>\t<payload-if-needed>\n
+```
+
+The host starts with `0\tready\tv1\t<width>\t<height>`. It currently accepts
+`ping`, `screenshot`, `navigate`, `reload`, `back`, `forward`, `url`, `state`,
+`focus`, `blur`, `text`, `key`, `click`, `move`, `scroll`, `resize`, and
+`quit`. Coordinates and resize dimensions are passed as two tab-separated
+integers. `text` is UTF-8 without tabs or line breaks. `key` accepts a CEF/DOM
+key name followed by an optional numeric modifier bitset (Ctrl=2, Alt=4,
+Meta=8); current named keys are Enter, Backspace, Tab, Delete, and arrow keys.
+A screenshot response is:
+
+```text
+<request-id>\tframe\t<width>\t<height>\tbgra\t<base64-pixels>\n
+```
+
+The pixels are a packed top-to-bottom BGRA buffer. The Rust adapter must make
+alpha opaque while converting it to its RGBA renderer image; some correct CEF
+Linux frames carry transparent alpha even when their colour channels contain a
+fully rendered opaque page. This protocol is deliberately not a public plugin
+API yet: it is the tested engine boundary used by the in-repository terminal
+client.
 
 ## Distribution and licensing
 
@@ -54,6 +86,6 @@ way to add those files to an fpasobrowser artifact; it checks the required
 notice files before returning.
 
 The CEF host is currently an engine migration component. The Servo engine
-remains the default until the host has passed the same navigation, form-input,
-and terminal-frame tests on Linux, macOS, and Windows. This avoids replacing a
-working release path with an unverified browser runtime.
+remains the default until the Rust adapter has passed the same navigation,
+form-input, and terminal-frame tests on Linux, macOS, and Windows. This avoids
+replacing a working release path with an unverified browser runtime.

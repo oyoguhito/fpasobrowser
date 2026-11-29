@@ -52,4 +52,13 @@ if [[ "$(head -c 2 "$smoke_frame")" != "BM" ]]; then
   echo "CEF host frame is not a BMP file: $smoke_frame" >&2
   exit 1
 fi
+# A document can load and trigger OnPaint while an incorrectly configured OSR
+# compositor still returns an all-black/transparent backing buffer. The local
+# fixture has an opaque white page, so it must contain substantially more than
+# the few non-zero bytes a black frame with antialiased text would contain.
+visible_bytes="$(tail -c +55 "$smoke_frame" | LC_ALL=C tr -d '\000' | wc -c)"
+if (( visible_bytes < 100000 )); then
+  echo "CEF host returned a blank or transparent paint buffer ($visible_bytes non-zero bytes)" >&2
+  exit 1
+fi
 printf 'CEF off-screen smoke test passed: %s\n' "$smoke_frame"

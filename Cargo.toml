@@ -8,16 +8,19 @@ repository = "https://github.com/oyoguhito/fpasobrowser"
 
 [features]
 default = ["servo-engine"]
+terminal-ui = ["dep:crossterm", "dep:open", "dep:tokio", "dep:url"]
 servo-engine = [
-    "dep:crossterm",
+    "terminal-ui",
     "dep:dpi",
     "dep:embedder_traits",
     "dep:open",
     "dep:rustls",
     "dep:servo",
-    "dep:tokio",
-    "dep:url",
 ]
+# Chromium/CEF runs as the supported native sidecar in engine/cef rather than
+# through an unmaintained Rust FFI binding. It intentionally has no Cargo
+# dependency on CEF: the matching runtime is staged beside the executable.
+cef-engine = ["terminal-ui"]
 
 [dependencies]
 anyhow = "1"
@@ -43,7 +46,7 @@ servo = { version = "0.8", optional = true, features = ["no-wgl"] }
 [[bin]]
 name = "fpasobrowser"
 path = "src/main.rs"
-required-features = ["servo-engine"]
+required-features = ["terminal-ui"]
 
 [[example]]
 name = "servo_offscreen"

@@ -38,6 +38,28 @@ Without a URL, fpasobrowser shows its built-in start page. Press `g` or click
 fpasobrowser https://example.com/
 ```
 
+## Chromium/CEF migration preview
+
+The current release default remains the embedded Servo engine. The checked-in
+Chromium path is available for validation as a CEF sidecar, without linking an
+unsupported Rust CEF binding. On Linux, build and stage the matching CEF host,
+then run the Rust terminal UI with the `cef-engine` feature:
+
+```sh
+bash scripts/test-cef-host.sh
+FPASOBROWSER_CEF_HOST="$PWD/target/cef-host/bin/fpasobrowser-cef-host" \
+  cargo run --no-default-features --features cef-engine -- \
+  --backend kitty examples/interaction.html
+```
+
+`--capture-only --dump-screenshot frame.png` provides a non-interactive
+end-to-end check of the same Rust → CEF → terminal-frame conversion. The
+preview already renders real Chromium frames and forwards mouse, scrolling,
+text, and named keys; multi-tab/popup lifecycle, link-hint overlays, and
+release artifact staging are still being completed before it becomes default
+on Windows, macOS, and Linux. See [`engine/cef/README.md`](engine/cef/README.md)
+for the exact native runtime and notice requirements.
+
 ## Source install and build (Windows, macOS, Linux)
 
 From a source checkout, the installer prepares the native Servo build
