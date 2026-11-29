@@ -1,0 +1,57 @@
+cmake_minimum_required(VERSION 3.21)
+
+# CEF's stock CMake module tests both C and C++ compiler capabilities while it
+# configures the generated C++ wrapper.
+project(fpasobrowser_cef_host LANGUAGES C CXX)
+
+set(CEF_ROOT "" CACHE PATH "Root of a verified CEF binary distribution")
+if(NOT CEF_ROOT)
+  message(FATAL_ERROR
+    "Set -DCEF_ROOT to the SDK path printed by scripts/prepare-cef-sdk.sh")
+endif()
+
+# CEF's current Linux detection recognizes the CMake spelling `arm64`, while
+# GNU toolchains on our ARM64 builders commonly report `aarch64`.  Without this
+# normalization CEF falls through to its x86_64 flags and adds `-m64`, which
+# GCC for AArch64 correctly rejects.  A caller supplied PROJECT_ARCH remains
+# authoritative for cross compilation.
+if(NOT DEFINED PROJECT_ARCH AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+  set(PROJECT_ARCH "arm64")
+endif()
+
+if(NOT EXISTS "${CEF_ROOT}/include/cef_app.h" OR
+   NOT EXISTS "${CEF_ROOT}/libcef_dll/CMakeLists.txt")
+  message(FATAL_ERROR
+    "CEF_ROOT does not look like a complete CEF binary distribution: ${CEF_ROOT}")
+endif()
+
+list(APPEND CMAKE_MODULE_PATH "${CEF_ROOT}/cmake")
+find_package(CEF REQUIRED)
+include_directories(${CEF_INCLUDE_PATH})
+
+# Define CEF's imported shared library target for the active build
+# configuration before the host links against it.
+ADD_LOGICAL_TARGET("libcef_lib" "${CEF_LIB_DEBUG}" "${CEF_LIB_RELEASE}")
+
+# CEF's C++ API is backed by this generated wrapper. It must be compiled from
+# the same SDK version as libcef; do not replace it with a system CEF package.
+add_subdirectory(
+  "${CEF_LIBCEF_DLL_WRAPPER_PATH}"
+  "${CMAKE_CURRENT_BINARY_DIR}/libcef_dll_wrapper"
+)
+
+add_executable(fpasobrowser-cef-host fpasobrowser_cef_host.cc)
+target_compile_features(fpasobrowser-cef-host PRIVATE cxx_std_20)
+target_link_libraries(fpasobrowser-cef-host PRIVATE
+  libcef_lib
+  libcef_dll_wrapper
+  ${CEF_STANDARD_LIBS}
+)
+
+# A CEF host is only runnable when the host executable is placed beside its
+# matching CEF Release/ and Resources/ directories. Runtime staging is done by
+# scripts/stage-cef-runtime.sh so release packaging can audit the notices too.
+set_target_properties(fpasobrowser-cef-host PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
