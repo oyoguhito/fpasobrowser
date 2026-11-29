@@ -222,10 +222,12 @@ Kitty Graphics Protocol in fpasoterm and other compatible terminals; use
 compatible terminal that is not detected. `sixel` uses a 216-color SIXEL stream for
 SIXEL-capable terminals.
 
-In fpasoterm, fpasobrowser does not issue its normal early retirement deletes.
-The fpasoterm receiver's bounded image store retires completed frames so a slow
-WebView2 decode is not cancelled before first paint. On Windows, ConPTY removes
-the public Kitty APC stream, so a current fpasoterm provides an authenticated
+In fpasoterm, fpasobrowser refreshes one persistent Kitty image/placement pair
+instead of adding a new full-pane placement for every frame. The receiver keeps
+the visible canvas until the replacement PNG has loaded, then updates that same
+placement. This avoids navigation frames that are clipped or left under an old
+placement when Herdr delays delete commands. On Windows, ConPTY removes the
+public Kitty APC stream, so a current fpasoterm provides an authenticated
 loopback bridge for the same Kitty PNG image/placement frame; the debug
 transport is `fpasoterm-ipc-png`. The bridge is normally inherited by the
 terminal child. If Herdr creates a pane from its background server instead,

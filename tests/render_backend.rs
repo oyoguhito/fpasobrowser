@@ -110,30 +110,31 @@ fn kitty_backend_emits_kitty_graphics_sequences() -> Result<()> {
 }
 
 #[test]
-fn fpasoterm_kitty_backend_schedules_the_previous_frame_before_replacement() -> Result<()> {
+fn fpasoterm_kitty_backend_reuses_one_placement_for_replacement() -> Result<()> {
     let image = DynamicImage::ImageRgba8(RgbaImage::new(1, 2));
     let backend = KittyBackend::for_fpasoterm();
     let size = RenderSize {
         columns: 10,
         rows: 5,
     };
-    let mut output = Vec::new();
-    backend.render(&image, size, &mut output)?;
-    backend.render(&image, size, &mut output)?;
-    backend.render(&image, size, &mut output)?;
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    let mut third = Vec::new();
+    backend.render(&image, size, &mut first)?;
+    backend.render(&image, size, &mut second)?;
+    backend.render(&image, size, &mut third)?;
 
-    let output = String::from_utf8(output)?;
-    assert_eq!(output.matches("a=T,f=100,t=d").count(), 3);
-    assert_eq!(output.matches("\x1b_Ga=d,d=I,i=").count(), 2);
-    let first_transfer = output.find("a=T,f=100,t=d").expect("first transfer");
-    let first_delete = output
-        .find("\x1b_Ga=d,d=I,i=")
-        .expect("first deferred delete");
-    let second_transfer = output[first_transfer + 1..]
-        .find("a=T,f=100,t=d")
-        .map(|offset| first_transfer + 1 + offset)
-        .expect("second transfer");
-    assert!(first_transfer < first_delete && first_delete < second_transfer);
+    let first = String::from_utf8(first)?;
+    let second = String::from_utf8(second)?;
+    let third = String::from_utf8(third)?;
+    assert_eq!(first, second);
+    assert_eq!(second, third);
+    assert!(first.starts_with("\x1b[H\x1b_Ga=T,f=100,t=d,i="));
+    assert!(!first.contains("\x1b_Ga=d,d=I,i="));
+    assert_eq!(
+        backend.sender_diagnostic_summary(),
+        "emitted frames=3 deletes=0 in-place replacements=2; receiver acknowledgement unavailable"
+    );
     Ok(())
 }
 

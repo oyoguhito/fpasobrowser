@@ -43,9 +43,11 @@ using the upper half-block character (`▀`):
 
 The Kitty backend sends a compact PNG screenshot through Kitty Graphics
 Protocol and places it into terminal cells. The same standard transport is
-used for fpasoterm, Kitty, and other compatible terminals. fpasoterm defers
-sender-side retirement to its bounded receiver, preventing a delayed WebView2
-decode from being deleted before it paints.
+used for fpasoterm, Kitty, and other compatible terminals. For fpasoterm,
+successive browser frames reuse one image/placement identity: its bounded
+receiver keeps the prior canvas visible until the replacement PNG is ready and
+then updates that same placement. This avoids a delayed Herdr delete leaving a
+clipped or stacked full-pane frame.
 It has much higher fidelity than half-block, but requires a compatible
 terminal.
 

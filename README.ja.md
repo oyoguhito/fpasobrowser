@@ -123,8 +123,9 @@ fpasotermを更新・完全再起動してから再試行してください。
 Windows上のcurrent fpasoterm内では、`--debug`に
 `backend=kitty transport=fpasoterm-ipc-png`が出ることを確認してください。固定portを開かず、
 通常は起動したterminal childだけが継承するloopback endpointとtokenを使います。Herdr paneでは
-short-lived current-user recordから同じbridgeを回復します。遷移後も前frameを保持したまま、新しいpage
-frameを取得・表示します。
+short-lived current-user recordから同じbridgeを回復します。fpasotermではframeごとに新しいfull-pane
+placementを重ねず、同じimage/placementを新しいpage frameで更新します。receiverはreplacement PNGが
+readyになるまで既存canvasを表示するため、遷移後の描画欠けを避けます。
 
 `--debug`では、標準errorへの出力に加えてpage上部へ **FPASOBROWSER DEVTOOLS** の
 operation timelineを表示します。`POST engine click` / `POST engine key Enter`はbrowserへの
@@ -147,7 +148,7 @@ LLVMは不要です。
 | `auto` | 既定。Kitty、またはgraphics対応のfpasotermを検出できれば`kitty`、それ以外は`half-block`を選択します。Windowsでは継承した互換性通知を使い、Herdr paneではcurrent userの短命recovery recordからactive bridgeを検出します。どちらも無い古いfpasotermでは`half-block`へfallbackします。 |
 | `half-block` | ANSI truecolorのみを使う可搬性重視のfallbackです。 |
 | `sixel` | SIXEL対応terminal用の216色画像表示です。 |
-| `kitty` | 圧縮済みPNG画像をKittyのimage/placement semanticsでterminal cellへ配置します。通常のdebug表示は`kitty-png`です。Windows上のcurrent fpasotermではConPTY越しのAPCを使わず、認証local bridgeによる`fpasoterm-ipc-png`を使います。通常は継承し、Herdr paneでは短命のcurrent-user recordから回復します。fpasotermを識別できる場合は、遷移frameのdecode中にも前frameを残すため、送信側のframe retirementを遅延します。 |
+| `kitty` | 圧縮済みPNG画像をKittyのimage/placement semanticsでterminal cellへ配置します。通常のdebug表示は`kitty-png`です。Windows上のcurrent fpasotermではConPTY越しのAPCを使わず、認証local bridgeによる`fpasoterm-ipc-png`を使います。通常は継承し、Herdr paneでは短命のcurrent-user recordから回復します。fpasotermを識別できる場合は、遷移frameも同じimage/placementへ更新します。receiverがreplacement PNGのready後に既存canvasを差し替えるため、full-pane placementを重ねません。 |
 
 ## 操作
 

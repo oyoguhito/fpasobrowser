@@ -293,15 +293,19 @@ pub struct KittyBackend {
     transport: KittyTransport,
     ipc_bridge: Option<FpasotermIpcBridge>,
     /// A normal terminal can release the frame from two updates ago as soon as
-    /// the next transfer is submitted. fpasoterm's decoder is asynchronous,
-    /// however, and needs its own deferred replacement protocol.
+    /// the next transfer is submitted. fpasoterm instead uses one persistent
+    /// image/placement pair, so it leaves this generic retirement policy off.
     retire_previous_frames: bool,
-    /// fpasoterm defers a delete sent immediately before a replacement until
-    /// that replacement paints. This preserves one fallback frame without
-    /// leaving a second full-screen placement after rendering becomes idle.
-    defer_previous_frame_retirement: bool,
+    /// fpasoterm keeps an image placement as a DOM canvas. Reusing that one
+    /// image/placement identity lets its receiver replace the canvas pixels
+    /// only after the next PNG is ready, rather than stacking another full
+    /// pane placement while a nested multiplexer delays a delete command.
+    reuse_active_placement: bool,
     /// The image for the newest frame.
     active_image_id: AtomicU32,
+    /// The placement paired with the active image when the receiver supports
+    /// in-place replacement.
+    active_placement_id: AtomicU32,
     /// Track the immediately preceding frame for normal terminals, where it
     /// remains visible while the newest transfer is decoded. The fpasoterm
     /// policy leaves retirement to its bounded receiver instead.
@@ -316,9 +320,8 @@ pub struct KittyBackend {
     emitted_frame_count: AtomicU32,
     /// Successful Kitty/fpasoterm delete commands sent by this process.
     emitted_delete_count: AtomicU32,
-    /// Deletes deliberately sent before a replacement for fpasoterm's
-    /// deferred-retirement receiver policy.
-    emitted_replacement_delete_count: AtomicU32,
+    /// Successful updates that reused a fpasoterm image/placement pair.
+    emitted_in_place_replacement_count: AtomicU32,
 }
 
 impl KittyBackend {
@@ -327,8 +330,10 @@ impl KittyBackend {
         Self::with_frame_retirement(true, false, KittyTransport::StandardApc)
     }
 
-    /// Use fpasoterm's deferred-delete replacement protocol with the standard
-    /// PNG transport, preventing completed frames from stacking in idle panes.
+    /// Reuse one fpasoterm image placement with the standard PNG transport.
+    /// The receiver retains the visible canvas until the replacement PNG has
+    /// loaded, so an idle Herdr pane has one fully updated placement instead
+    /// of a stack of individually retired full-pane images.
     #[must_use]
     pub fn for_fpasoterm() -> Self {
         Self::with_frame_retirement(false, true, KittyTransport::StandardApc)
@@ -347,7 +352,7 @@ impl KittyBackend {
     pub fn for_windows_fpasoterm_ipc() -> Option<Self> {
         FpasotermIpcBridge::from_environment().map(|bridge| {
             let mut backend =
-                Self::with_frame_retirement(false, false, KittyTransport::FpasotermIpc);
+                Self::with_frame_retirement(false, true, KittyTransport::FpasotermIpc);
             backend.ipc_bridge = Some(bridge);
             backend
         })
@@ -355,7 +360,7 @@ impl KittyBackend {
 
     fn with_frame_retirement(
         retire_previous_frames: bool,
-        defer_previous_frame_retirement: bool,
+        reuse_active_placement: bool,
         transport: KittyTransport,
     ) -> Self {
         let scoped_id = KITTY_ID_NAMESPACE | (process::id() & 0x00ff_ffff);
@@ -363,15 +368,16 @@ impl KittyBackend {
             transport,
             ipc_bridge: None,
             retire_previous_frames,
-            defer_previous_frame_retirement,
+            reuse_active_placement,
             active_image_id: AtomicU32::new(0),
+            active_placement_id: AtomicU32::new(0),
             retained_image_id: AtomicU32::new(0),
             last_render_size: Mutex::new(None),
             next_image_id: AtomicU32::new(scoped_id),
             next_placement_id: AtomicU32::new(scoped_id),
             emitted_frame_count: AtomicU32::new(0),
             emitted_delete_count: AtomicU32::new(0),
-            emitted_replacement_delete_count: AtomicU32::new(0),
+            emitted_in_place_replacement_count: AtomicU32::new(0),
         }
     }
 
@@ -391,10 +397,10 @@ impl KittyBackend {
     #[must_use]
     pub fn sender_diagnostic_summary(&self) -> String {
         format!(
-            "emitted frames={} deletes={} pre-replacement deletes={}; receiver acknowledgement unavailable",
+            "emitted frames={} deletes={} in-place replacements={}; receiver acknowledgement unavailable",
             self.emitted_frame_count.load(Ordering::Relaxed),
             self.emitted_delete_count.load(Ordering::Relaxed),
-            self.emitted_replacement_delete_count.load(Ordering::Relaxed),
+            self.emitted_in_place_replacement_count.load(Ordering::Relaxed),
         )
     }
 
@@ -461,38 +467,61 @@ impl RenderBackend for KittyBackend {
             previous_size
         };
         let geometry_changed = previous_size.is_some_and(|previous| previous != size);
-        // Re-transmitting bytes for an existing Kitty image id deletes every
-        // placement for that id before the replacement can be decoded. That
-        // creates a black/blank interval in terminals without fpasoterm's
-        // deferred-delete implementation. Instead, transmit a fresh image id
-        // into a fresh placement and retain the preceding frame. On the next
-        // successful replacement we may release the frame before that one.
-        // Thus at least one fully submitted old frame survives while each new
-        // frame crosses the nested fpasoterm/Herdr PTY and decode queues.
-        let image_id = self.next_image_id.fetch_add(1, Ordering::Relaxed);
-        let previous_image_id = self.active_image_id.swap(image_id, Ordering::Relaxed);
-        let retained_image_id = if geometry_changed {
-            self.retained_image_id.swap(0, Ordering::Relaxed)
+        // A generic Kitty terminal receives fresh image/placement IDs and
+        // retains one preceding frame until the following transfer is ready.
+        // fpasoterm has a different, more reliable path: its receiver updates
+        // an existing DOM canvas in place, retaining its visible pixels until
+        // the replacement PNG loads. Reusing that identity removes a
+        // navigation's old placement instead of creating a second full-pane
+        // layer that Herdr must later delete.
+        let (
+            image_id,
+            previous_image_id,
+            retained_image_id,
+            placement_id,
+            reusing_active_placement,
+        ) = if self.reuse_active_placement {
+            let active_image_id = self.active_image_id.load(Ordering::Relaxed);
+            let active_placement_id = self.active_placement_id.load(Ordering::Relaxed);
+            let image_id = if active_image_id == 0 {
+                self.next_image_id.fetch_add(1, Ordering::Relaxed)
+            } else {
+                active_image_id
+            };
+            let placement_id = if active_placement_id == 0 {
+                self.next_placement_id.fetch_add(1, Ordering::Relaxed)
+            } else {
+                active_placement_id
+            };
+            (
+                image_id,
+                0,
+                0,
+                placement_id,
+                active_image_id != 0 && active_placement_id != 0,
+            )
         } else {
-            self.retained_image_id
-                .swap(previous_image_id, Ordering::Relaxed)
+            let image_id = self.next_image_id.fetch_add(1, Ordering::Relaxed);
+            let previous_image_id = self.active_image_id.swap(image_id, Ordering::Relaxed);
+            let retained_image_id = if geometry_changed {
+                self.retained_image_id.swap(0, Ordering::Relaxed)
+            } else {
+                self.retained_image_id
+                    .swap(previous_image_id, Ordering::Relaxed)
+            };
+            let placement_id = self.next_placement_id.fetch_add(1, Ordering::Relaxed);
+            (
+                image_id,
+                previous_image_id,
+                retained_image_id,
+                placement_id,
+                false,
+            )
         };
-        let placement_id = self.next_placement_id.fetch_add(1, Ordering::Relaxed);
 
-        if self.defer_previous_frame_retirement && previous_image_id != 0 {
-            // fpasoterm snapshots this deletion and applies it only once the
-            // following placement has painted.  Sending it before the new
-            // transfer avoids both a black gap and an old full-page frame
-            // remaining forever when the browser becomes idle after two
-            // renders (the duplicated Baguette/Herdr symptom).
-            self.write_delete(writer, previous_image_id)?;
-            self.emitted_replacement_delete_count
-                .fetch_add(1, Ordering::Relaxed);
-        } else if self.retire_previous_frames && geometry_changed {
-            // fpasoterm defers this delete until the following replacement
-            // has painted.  Sending it before the transfer lets that renderer
-            // pair the two operations, while a different-sized stale frame is
-            // never retained long enough to overlap the new bottom/right edge.
+        if self.retire_previous_frames && geometry_changed {
+            // A differently sized generic placement must not remain long
+            // enough to overlap the new bottom/right edge.
             for stale_image_id in [previous_image_id, retained_image_id] {
                 if stale_image_id != 0 && stale_image_id != image_id {
                     self.write_delete(writer, stale_image_id)?;
@@ -546,13 +575,10 @@ impl RenderBackend for KittyBackend {
                 .send(1, image_id, placement_id, size, &encode_png(image)?)?;
         }
 
-        // Keep two overlapping placements at the same geometry. The retired ID is two frames old,
-        // so deleting it cannot leave the just-visible predecessor absent
-        // while this transfer is decoded. A distinct placement id is important
-        // here: fpasoterm's deferred delete must remove only that retired
-        // canvas, never the newest replacement or its one-frame fallback.
+        // Keep two overlapping generic placements at the same geometry. The
+        // retired ID is two frames old, so deleting it cannot leave the
+        // just-visible predecessor absent while this transfer is decoded.
         if self.retire_previous_frames
-            && !self.defer_previous_frame_retirement
             && !geometry_changed
             && retained_image_id != 0
             && retained_image_id != previous_image_id
@@ -566,6 +592,16 @@ impl RenderBackend for KittyBackend {
         // the frame boundary explicit avoids waiting for a later status line
         // before its first APC becomes readable.
         writer.flush().context("flush Kitty Graphics frame")?;
+        if self.reuse_active_placement {
+            self.active_image_id.store(image_id, Ordering::Relaxed);
+            self.active_placement_id
+                .store(placement_id, Ordering::Relaxed);
+            self.retained_image_id.store(0, Ordering::Relaxed);
+        }
+        if reusing_active_placement {
+            self.emitted_in_place_replacement_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.emitted_frame_count.fetch_add(1, Ordering::Relaxed);
 
         Ok(())
@@ -577,6 +613,7 @@ impl RenderBackend for KittyBackend {
 
     fn cleanup(&self, writer: &mut dyn Write) -> Result<()> {
         let image_id = self.active_image_id.swap(0, Ordering::Relaxed);
+        self.active_placement_id.store(0, Ordering::Relaxed);
         let retained_image_id = self.retained_image_id.swap(0, Ordering::Relaxed);
         *self
             .last_render_size
@@ -654,7 +691,7 @@ mod tests {
         let backend = KittyBackend::for_fpasoterm();
         assert_eq!(
             backend.sender_diagnostic_summary(),
-            "emitted frames=0 deletes=0 pre-replacement deletes=0; receiver acknowledgement unavailable"
+            "emitted frames=0 deletes=0 in-place replacements=0; receiver acknowledgement unavailable"
         );
     }
 
