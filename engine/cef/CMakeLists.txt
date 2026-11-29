@@ -54,4 +54,10 @@ target_link_libraries(fpasobrowser-cef-host PRIVATE
 # scripts/stage-cef-runtime.sh so release packaging can audit the notices too.
 set_target_properties(fpasobrowser-cef-host PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+  # `libcef_lib` comes from an absolute SDK path at build time. Do not retain
+  # that path in the executable: the staged artifact must load its matching
+  # libcef.so and resources from beside the host on every machine.
+  BUILD_RPATH "\$ORIGIN"
+  INSTALL_RPATH "\$ORIGIN"
+  BUILD_WITH_INSTALL_RPATH TRUE
 )

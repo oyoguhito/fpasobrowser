@@ -28,12 +28,21 @@ publisher's SHA-1 sidecar before it exposes the SDK path to CMake.
 cmake -S engine/cef -B target/cef-host \
   -DCEF_ROOT="$(cat target/cef/SDK_ROOT)"
 cmake --build target/cef-host --config Release
+bash scripts/stage-cef-runtime.sh "$(cat target/cef/SDK_ROOT)" target/cef-host/bin
 ```
 
 The SDK version is pinned in `scripts/prepare-cef-sdk.sh`. The build output
 must be packaged with the matching CEF `Release/`, `Resources/`, `LICENSE.txt`,
 and `CREDITS.html` files. Do not mix SDK versions: CEF requires the C++ wrapper
 and `libcef` to share an API hash.
+
+On Linux, `bash scripts/test-cef-host.sh` performs all of the above against a
+local HTML fixture and checks that CEF returned an off-screen BMP frame. The
+host intentionally uses CEF's windowless compositor rather than Chromium's
+separate `--headless` compositor: current Linux CEF builds can load a document
+in `--headless` mode without ever delivering `CefRenderHandler::OnPaint`.
+Use `--cache-path <absolute-directory>` to select an isolated Chromium profile;
+the future Rust launcher will provide a per-user persistent path.
 
 ## Distribution and licensing
 

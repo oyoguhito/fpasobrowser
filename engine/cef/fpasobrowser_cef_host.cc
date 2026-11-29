@@ -37,12 +37,13 @@ struct Options {
   int height = kDefaultHeight;
   std::string url = "https://www.google.com/";
   std::optional<std::filesystem::path> dump_bmp;
+  std::optional<std::filesystem::path> cache_path;
 };
 
 void PrintUsage() {
   std::cerr
       << "usage: fpasobrowser-cef-host [--url URL] [--width PIXELS] "
-         "[--height PIXELS] --dump-bmp PATH\n";
+         "[--height PIXELS] [--cache-path DIRECTORY] --dump-bmp PATH\n";
 }
 
 std::optional<int> ParseDimension(const char* value) {
@@ -92,6 +93,12 @@ std::optional<Options> ParseOptions(int argc, char* argv[]) {
         return std::nullopt;
       }
       options.dump_bmp = std::filesystem::path(dump_bmp);
+    } else if (argument == "--cache-path") {
+      const char* cache_path = value();
+      if (cache_path == nullptr) {
+        return std::nullopt;
+      }
+      options.cache_path = std::filesystem::path(cache_path);
     } else if (argument == "--help" || argument == "-h") {
       PrintUsage();
       return std::nullopt;
@@ -172,11 +179,10 @@ class HostApp final : public CefApp {
   void OnBeforeCommandLineProcessing(
       const CefString& /*process_type*/,
       CefRefPtr<CefCommandLine> command_line) override {
-    // fpasobrowser has no native browser window: Chromium must retain its
-    // off-screen compositor even in a terminal, an SSH session, or a Herdr
-    // pane without an X/Wayland display. CEF forwards these to every Chromium
-    // process it starts.
-    command_line->AppendSwitch("headless");
+    // fpasobrowser has no native browser window. Retain CEF's windowless
+    // compositor rather than Chromium's separate `--headless` compositor:
+    // on current Linux CEF builds the latter can load a page successfully but
+    // suppress CefRenderHandler::OnPaint entirely.
     command_line->AppendSwitch("disable-gpu");
     command_line->AppendSwitch("disable-gpu-compositing");
   }
@@ -198,6 +204,11 @@ class OffscreenClient final : public CefClient,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     browser_ = browser;
+    // Ask CEF to allocate and paint the initial off-screen surface explicitly.
+    // This is harmless for normal OSR startup and is needed by some Linux
+    // compositor configurations that otherwise wait for the first resize.
+    browser_->GetHost()->WasResized();
+    browser_->GetHost()->Invalidate(PET_VIEW);
     std::cerr << "fpasobrowser-cef-host: browser created "
               << options_.width << 'x' << options_.height << '\n';
   }
@@ -217,6 +228,37 @@ class OffscreenClient final : public CefClient,
                             bool /*can_go_forward*/) override {
     if (!is_loading && browser_ && browser_->IsSame(browser)) {
       main_frame_loaded_ = true;
+      std::cerr << "fpasobrowser-cef-host: main frame load completed\n";
+    }
+  }
+
+  void OnLoadStart(CefRefPtr<CefBrowser> /*browser*/,
+                   CefRefPtr<CefFrame> frame,
+                   TransitionType /*transition_type*/) override {
+    if (frame->IsMain()) {
+      std::cerr << "fpasobrowser-cef-host: main frame load started "
+                << frame->GetURL().ToString() << '\n';
+    }
+  }
+
+  void OnLoadEnd(CefRefPtr<CefBrowser> /*browser*/,
+                 CefRefPtr<CefFrame> frame,
+                 int http_status_code) override {
+    if (frame->IsMain()) {
+      std::cerr << "fpasobrowser-cef-host: main frame load ended status="
+                << http_status_code << '\n';
+    }
+  }
+
+  void OnLoadError(CefRefPtr<CefBrowser> /*browser*/,
+                   CefRefPtr<CefFrame> frame,
+                   ErrorCode error_code,
+                   const CefString& error_text,
+                   const CefString& failed_url) override {
+    if (frame->IsMain()) {
+      std::cerr << "fpasobrowser-cef-host: main frame load error=" << error_code
+                << " url=" << failed_url.ToString()
+                << " detail=" << error_text.ToString() << '\n';
     }
   }
 
@@ -239,6 +281,11 @@ class OffscreenClient final : public CefClient,
     std::memcpy(painted_frame_.data(), buffer, byte_count);
     painted_width_ = width;
     painted_height_ = height;
+    if (!first_paint_logged_) {
+      first_paint_logged_ = true;
+      std::cerr << "fpasobrowser-cef-host: first view paint " << width << 'x'
+                << height << '\n';
+    }
 
     // The first off-screen paint can be Chromium's about:blank surface. Wait
     // until the requested main-frame load completed so a successful smoke test
@@ -260,6 +307,7 @@ class OffscreenClient final : public CefClient,
   CefRefPtr<CefBrowser> browser_;
   bool main_frame_loaded_ = false;
   bool frame_written_ = false;
+  bool first_paint_logged_ = false;
   int painted_width_ = 0;
   int painted_height_ = 0;
   std::vector<std::uint8_t> painted_frame_;
@@ -270,22 +318,58 @@ class OffscreenClient final : public CefClient,
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  CefMainArgs main_args(argc, argv);
+  CefRefPtr<HostApp> app = new HostApp;
+  // Chromium re-executes this binary for zygote, GPU, renderer and utility
+  // processes, passing `--type=...` and private switches. Let CEF consume
+  // those arguments before parsing the host's main-process-only CLI.
+  const int subprocess_exit_code = CefExecuteProcess(main_args, app, nullptr);
+  if (subprocess_exit_code >= 0) {
+    return subprocess_exit_code;
+  }
+
   const auto options = ParseOptions(argc, argv);
   if (!options) {
     return 64;
   }
 
-  CefMainArgs main_args(argc, argv);
-  CefRefPtr<HostApp> app = new HostApp;
-  const int subprocess_exit_code = CefExecuteProcess(main_args, app, nullptr);
-  if (subprocess_exit_code >= 0) {
-    return subprocess_exit_code;
+  std::error_code executable_error;
+  const auto executable_path =
+      std::filesystem::weakly_canonical(std::filesystem::absolute(argv[0]),
+                                        executable_error);
+  if (executable_error) {
+    std::cerr << "fpasobrowser-cef-host: could not resolve executable path: "
+              << executable_error.message() << '\n';
+    return 1;
+  }
+  const auto runtime_directory = executable_path.parent_path();
+  const auto cache_path = options->cache_path.value_or(
+      std::filesystem::temp_directory_path() / "fpasobrowser-cef-cache");
+  std::filesystem::create_directories(cache_path, executable_error);
+  if (executable_error) {
+    std::cerr << "fpasobrowser-cef-host: could not create cache directory "
+              << cache_path << ": " << executable_error.message() << '\n';
+    return 1;
+  }
+  const auto absolute_cache_path =
+      std::filesystem::absolute(cache_path, executable_error);
+  if (executable_error) {
+    std::cerr << "fpasobrowser-cef-host: could not resolve cache directory "
+              << cache_path << ": " << executable_error.message() << '\n';
+    return 1;
   }
 
   CefSettings settings;
   settings.no_sandbox = true;
   settings.windowless_rendering_enabled = true;
   settings.log_severity = LOGSEVERITY_WARNING;
+  // CEF's Linux defaults are relative to the current working directory. The
+  // Rust launcher may be invoked from any directory, so bind resources to the
+  // verified runtime staged beside this executable instead.
+  CefString(&settings.resources_dir_path) = runtime_directory.string();
+  CefString(&settings.locales_dir_path) =
+      (runtime_directory / "locales").string();
+  CefString(&settings.root_cache_path) = absolute_cache_path.string();
 
   if (!CefInitialize(main_args, settings, app, nullptr)) {
     std::cerr << "fpasobrowser-cef-host: CefInitialize failed\n";
