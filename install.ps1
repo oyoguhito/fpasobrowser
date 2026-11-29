@@ -17,7 +17,7 @@ function Test-CommandOrPath {
 }
 
 function Install-WingetPackage {
-    param([string]$Id, [string]$Description)
+    param([string]$Id, [string]$Description, [string[]]$ExtraArguments = @())
     $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
     if (-not $winget) {
         $winget = Get-Command winget -ErrorAction SilentlyContinue
@@ -26,7 +26,7 @@ function Install-WingetPackage {
         throw "fpasobrowser install: Windows Package Manager (winget) is required to install $Description. Install it, or install the prerequisite manually and rerun .\install.cmd --build-only."
     }
     Write-Host "fpasobrowser install: installing $Description..."
-    & $winget.Source install --id $Id --exact --silent --accept-package-agreements --accept-source-agreements
+    & $winget.Source install --id $Id --exact --silent --accept-package-agreements --accept-source-agreements @ExtraArguments
     if ($LASTEXITCODE -ne 0) {
         throw "fpasobrowser install: winget could not install $Description (exit code $LASTEXITCODE)."
     }
@@ -38,15 +38,23 @@ if (-not $BuildOnly) {
         Install-WingetPackage -Id "Rustlang.Rustup" -Description "Rust stable"
     }
 
-    $pythonPath = Join-Path $env:LocalAppData "Programs\Python\Python312\python.exe"
-    if (-not (Test-CommandOrPath -Command "python" -Path $pythonPath) -and
-        -not (Test-CommandOrPath -Command "py" -Path "")) {
-        Install-WingetPackage -Id "Python.Python.3.12" -Description "Python 3"
+    if (-not (Test-CommandOrPath -Command "cmake.exe" -Path "")) {
+        Install-WingetPackage -Id "Kitware.CMake" -Description "CMake"
     }
 
-    $libclang = Join-Path $env:ProgramFiles "LLVM\bin\libclang.dll"
-    if (-not (Test-Path -LiteralPath $libclang -PathType Leaf)) {
-        Install-WingetPackage -Id "LLVM.LLVM" -Description "LLVM"
+    $compiler = (Get-Command cl.exe -ErrorAction SilentlyContinue)
+    if (-not $compiler) { $compiler = Get-Command clang-cl.exe -ErrorAction SilentlyContinue }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    $hasVisualCpp = $false
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $hasVisualCpp = -not [string]::IsNullOrWhiteSpace(
+            (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+        )
+    }
+    if (-not $compiler -and -not $hasVisualCpp) {
+        Install-WingetPackage -Id "Microsoft.VisualStudio.2022.BuildTools" -Description "Visual Studio Build Tools C++ workload" -ExtraArguments @(
+            "--override", "--wait --quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+        )
     }
 }
 

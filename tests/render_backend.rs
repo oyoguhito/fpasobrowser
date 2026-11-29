@@ -166,7 +166,7 @@ fn windows_fpasoterm_osc_envelopes_stay_below_the_conpty_legacy_limit() -> Resul
     let mut pixels = RgbaImage::new(32, 32);
     for (index, pixel) in pixels.pixels_mut().enumerate() {
         let value = u8::try_from((index * 73) % 251).expect("value is within a byte");
-        // Servo's Windows software snapshot can retain page RGB values while
+        // A Windows browser snapshot can retain page RGB values while
         // reporting alpha=0. This matches the image that must remain visible
         // through the Canvas graphics bridge.
         *pixel = image::Rgba([value, value.wrapping_mul(29), value.wrapping_mul(97), 0]);

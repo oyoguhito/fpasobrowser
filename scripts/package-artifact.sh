@@ -6,70 +6,59 @@ if [[ $# -ne 1 ]]; then
   exit 64
 fi
 
-label="$1"
+root_dir="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root_dir"
+
+platform="$1"
 version="$(awk -F '"' '$1 ~ /^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
 if [[ -z "$version" ]]; then
-  echo "could not read package version from Cargo.toml" >&2
+  echo "could not determine package version from Cargo.toml" >&2
   exit 1
 fi
 
-binary="fpasobrowser"
-if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
-  binary+=".exe"
-fi
-
-binary_path="target/release/${binary}"
-if [[ ! -f "$binary_path" ]]; then
-  echo "release binary not found: $binary_path" >&2
-  exit 1
-fi
+case "$platform" in
+  windows-*) binary="target/release/fpasobrowser.exe"; host="target/cef-host/bin/fpasobrowser-cef-host.exe" ;;
+  *) binary="target/release/fpasobrowser"; host="target/cef-host/bin/fpasobrowser-cef-host" ;;
+esac
+runtime_dir="$(dirname "$host")"
+for required in "$binary" "$host" "$runtime_dir/icudtl.dat" \
+  "$runtime_dir/CEF_LICENSE.txt" "$runtime_dir/CEF_CREDITS.html"; do
+  if [[ ! -f "$required" ]]; then
+    echo "required release file is missing: $required" >&2
+    exit 1
+  fi
+done
 
 bash scripts/collect-third-party-licenses.sh
 
-mkdir -p artifacts
-archive="artifacts/fpasobrowser-v${version}-${label}.tar.gz"
-runtime_files=("$binary")
-windows_launcher=''
-if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
-  for runtime in libEGL.dll libGLESv2.dll; do
-    runtime_path="target/release/${runtime}"
-    if [[ ! -f "$runtime_path" ]]; then
-      echo "Windows ANGLE runtime was not staged: $runtime_path" >&2
-      exit 1
-    fi
-    runtime_files+=("$runtime")
-  done
-  if [[ ! -f fpasobrowser.cmd ]]; then
-    echo "Windows launcher was not found: fpasobrowser.cmd" >&2
-    exit 1
-  fi
-  windows_launcher='fpasobrowser.cmd'
-fi
-package_files=("${runtime_files[@]}")
-if [[ -n "$windows_launcher" ]]; then
-  package_files+=("$windows_launcher")
-fi
-staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/fpasobrowser-package.XXXXXX")"
-trap 'rm -rf -- "$staging_dir"' EXIT
-for runtime_file in "${runtime_files[@]}"; do
-  cp "target/release/$runtime_file" "$staging_dir/"
-done
-if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
-  cp fpasobrowser.cmd "$staging_dir/"
-fi
-cp LICENSE THIRD_PARTY_NOTICES.md Cargo.lock "$staging_dir/"
-cp -R target/release/THIRD_PARTY_LICENSES "$staging_dir/"
-tar -C "$staging_dir" -czf "$archive" \
-  "${package_files[@]}" LICENSE THIRD_PARTY_NOTICES.md Cargo.lock THIRD_PARTY_LICENSES
+archive_name="fpasobrowser-v${version}-${platform}"
+artifact_dir="$root_dir/artifacts"
+staging_root="$root_dir/target/package/$archive_name"
+rm -rf -- "$staging_root"
+mkdir -p "$staging_root/cef"
 
-# The accompanying notices are part of the distributable artifact, not merely
-# repository documentation. Verify their presence after creating the archive so
-# a packaging change cannot silently omit the MPL source notice or a collected
-# third-party license file.
-for required_entry in LICENSE THIRD_PARTY_NOTICES.md Cargo.lock THIRD_PARTY_LICENSES/README.md; do
-  if ! tar -tzf "$archive" "$required_entry" >/dev/null; then
-    echo "required redistribution material is missing from $archive: $required_entry" >&2
+cp "$binary" "$staging_root/"
+cp -R "$runtime_dir/." "$staging_root/cef/"
+cp LICENSE THIRD_PARTY_NOTICES.md Cargo.lock "$staging_root/"
+cp -R target/release/THIRD_PARTY_LICENSES "$staging_root/THIRD_PARTY_LICENSES"
+if [[ "$platform" == windows-* ]]; then
+  cp fpasobrowser.cmd "$staging_root/"
+fi
+
+mkdir -p "$artifact_dir"
+archive="$artifact_dir/${archive_name}.tar.gz"
+rm -f -- "$archive"
+tar -C "$(dirname "$staging_root")" -czf "$archive" "$archive_name"
+
+for entry in \
+  "$archive_name/cef/$(basename "$host")" \
+  "$archive_name/cef/icudtl.dat" \
+  "$archive_name/cef/CEF_LICENSE.txt" \
+  "$archive_name/cef/CEF_CREDITS.html"; do
+  tar -tzf "$archive" | grep -Fqx "$entry" || {
+    echo "package verification failed: missing $entry" >&2
     exit 1
-  fi
+  }
 done
-printf 'created %s\n' "$archive"
+
+printf 'created verified CEF release archive: %s\n' "$archive"

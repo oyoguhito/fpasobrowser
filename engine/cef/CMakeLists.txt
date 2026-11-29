@@ -54,10 +54,30 @@ target_link_libraries(fpasobrowser-cef-host PRIVATE
 # scripts/stage-cef-runtime.sh so release packaging can audit the notices too.
 set_target_properties(fpasobrowser-cef-host PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-  # `libcef_lib` comes from an absolute SDK path at build time. Do not retain
-  # that path in the executable: the staged artifact must load its matching
-  # libcef.so and resources from beside the host on every machine.
-  BUILD_RPATH "\$ORIGIN"
-  INSTALL_RPATH "\$ORIGIN"
-  BUILD_WITH_INSTALL_RPATH TRUE
 )
+
+# `libcef_lib` comes from an absolute SDK path at build time. Do not retain
+# that path in the executable: the staged artifact must load its matching
+# shared library/framework and resources from the artifact directory.
+if(APPLE)
+  set_target_properties(fpasobrowser-cef-host PROPERTIES
+    BUILD_RPATH "@loader_path"
+    INSTALL_RPATH "@loader_path"
+    BUILD_WITH_INSTALL_RPATH TRUE
+  )
+elseif(UNIX)
+  set_target_properties(fpasobrowser-cef-host PROPERTIES
+    BUILD_RPATH "\$ORIGIN"
+    INSTALL_RPATH "\$ORIGIN"
+    BUILD_WITH_INSTALL_RPATH TRUE
+  )
+endif()
+
+# Visual Studio and Xcode otherwise append the configuration name below bin/.
+# Keeping every configuration in the same runtime directory lets the Rust
+# launcher and artifact packager use one platform-independent host path.
+foreach(configuration DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+  set_target_properties(fpasobrowser-cef-host PROPERTIES
+    "RUNTIME_OUTPUT_DIRECTORY_${configuration}" "${CMAKE_BINARY_DIR}/bin"
+  )
+endforeach()

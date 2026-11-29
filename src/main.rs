@@ -1,10 +1,3 @@
-// Recent Rust toolchains surface successful macOS linker stderr as warnings.
-// Servo's monolithic binary can exceed ld's compact-unwind encoding budget;
-// the linker already falls back to DWARF unwind data and this is not a build
-// or runtime failure. Suppress that platform-specific toolchain diagnostic
-// without changing the application's panic or exception-handling behaviour.
-#![cfg_attr(target_os = "macos", allow(linker_messages))]
-
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use clap::Parser;
@@ -21,14 +14,8 @@ use std::{
 use url::Url;
 
 mod app;
-#[cfg(feature = "cef-engine")]
 #[path = "cef_browser.rs"]
 mod browser;
-#[cfg(all(not(feature = "cef-engine"), feature = "servo-engine"))]
-#[path = "servo_browser.rs"]
-mod browser;
-#[cfg(not(any(feature = "cef-engine", feature = "servo-engine")))]
-compile_error!("enable either the cef-engine or servo-engine feature");
 mod input;
 mod terminal;
 
@@ -44,7 +31,7 @@ struct Cli {
     #[arg(long)]
     version_info: bool,
 
-    /// Check the embedded Servo runtime files available to this binary and exit.
+    /// Check the staged Chromium/CEF runtime files available to this binary and exit.
     /// For a source checkout that cannot build yet, use bin/fpasobrowser.ps1
     /// --doctor on Windows or bin/fpasobrowser --doctor on Unix instead.
     #[arg(long)]
@@ -63,7 +50,7 @@ struct Cli {
     viewport: Option<BrowserViewport>,
 
     /// Physical pixel size of one terminal cell for the SIXEL backend, for example 8x17.
-    /// This keeps the SIXEL raster, Servo viewport, and mouse coordinates aligned.
+    /// This keeps the SIXEL raster, Chromium viewport, and mouse coordinates aligned.
     #[arg(
         long,
         value_parser = parse_terminal_cell_pixels,
@@ -96,7 +83,7 @@ struct Cli {
 fn main() -> Result<()> {
     // Clap owns the conventional `--version` / `-V` flags. `-v` is kept as a
     // fpasoterm-compatible alias, but must be handled before parsing so it
-    // cannot become a required field or initialize the embedded Servo runtime.
+    // cannot become a required field or initialize the Chromium runtime.
     if std::env::args_os().skip(1).any(|argument| argument == "-v") {
         print_version_info_and_exit()?;
     }
@@ -115,11 +102,7 @@ fn main() -> Result<()> {
     let result = runtime.block_on(run(cli));
 
     if capture_only {
-        // Servo can leave process-global platform resources behind after an
-        // otherwise successful offscreen capture. The PNG is already flushed
-        // before run returns; bypassing Tokio/Servo's process-exit teardown
-        // avoids a post-capture crash while retaining the conventional exit
-        // status for this one-shot command.
+        // The PNG is already flushed before this one-shot command returns.
         match result {
             Ok(()) => std::process::exit(0),
             Err(error) => {
@@ -129,16 +112,12 @@ fn main() -> Result<()> {
         }
     }
 
-    // The interactive path explicitly joins its Servo owner thread before
-    // returning.  Let Rust/Tokio then unwind normally: forcing process exit
-    // while Servo still owns Mozilla mutexes can race its native destructors
-    // and crash at shutdown.
     result
 }
 
 fn print_version_info_and_exit() -> Result<()> {
-    // Do not construct Tokio or enter Servo's linked runtime for a simple
-    // metadata query. In particular, process termination after a Tokio
+    // Do not construct Tokio or start a native browser process for a simple
+    // metadata query. In particular, process termination after an async
     // runtime had been created could wait indefinitely on this platform.
     // Flushing before the explicit exit preserves the expected CLI output.
     let mut stdout = io::stdout().lock();
@@ -157,48 +136,52 @@ fn print_runtime_doctor() -> Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "fpasobrowser doctor")?;
     writeln!(stdout, "version: {}", version_info())?;
-    #[cfg(feature = "cef-engine")]
     writeln!(
         stdout,
         "engine: Chromium/CEF sidecar (requires matching staged CEF runtime)"
-    )?;
-    #[cfg(not(feature = "cef-engine"))]
-    writeln!(
-        stdout,
-        "engine: embedded Servo (no external browser required)"
     )?;
 
     let executable = std::env::current_exe().context("locate fpasobrowser executable")?;
     writeln!(stdout, "executable: {}", executable.display())?;
 
-    #[cfg(target_os = "windows")]
-    {
-        let directory = executable
-            .parent()
-            .context("locate fpasobrowser executable directory")?;
-        let mut missing = Vec::new();
-        for name in ["libEGL.dll", "libGLESv2.dll"] {
-            let path = directory.join(name);
-            if path.is_file() {
-                writeln!(stdout, "runtime {name}: OK ({})", path.display())?;
-            } else {
-                writeln!(
-                    stdout,
-                    "runtime {name}: MISSING (expected beside fpasobrowser.exe)"
-                )?;
-                missing.push(name);
-            }
+    let directory = executable
+        .parent()
+        .context("locate fpasobrowser executable directory")?;
+    let cef_runtime = directory.join("cef");
+    let host_name = if cfg!(target_os = "windows") {
+        "fpasobrowser-cef-host.exe"
+    } else {
+        "fpasobrowser-cef-host"
+    };
+    let mut missing = Vec::new();
+    for name in [
+        host_name,
+        "icudtl.dat",
+        "CEF_LICENSE.txt",
+        "CEF_CREDITS.html",
+    ] {
+        let path = cef_runtime.join(name);
+        if path.is_file() {
+            writeln!(stdout, "CEF runtime {name}: OK ({})", path.display())?;
+        } else {
+            writeln!(
+                stdout,
+                "CEF runtime {name}: MISSING (expected in {})",
+                cef_runtime.display()
+            )?;
+            missing.push(name);
         }
-        if !missing.is_empty() {
-            anyhow::bail!(
-                "Windows ANGLE runtime is incomplete. Re-extract the complete release archive, or run scripts/prepare-windows-runtime.ps1 after a source build."
-            );
-        }
+    }
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "Chromium/CEF runtime is incomplete. Re-extract the complete release archive, or rebuild with bin/fpasobrowser --rebuild (fpasobrowser.cmd --rebuild on Windows)."
+        );
     }
 
     #[cfg(target_os = "linux")]
     {
-        match Command::new("ldd").arg(&executable).output() {
+        let cef_host = cef_runtime.join(host_name);
+        match Command::new("ldd").arg(&cef_host).output() {
             Ok(output) if output.status.success() => {
                 let ldd_output = String::from_utf8_lossy(&output.stdout);
                 let missing: Vec<_> = ldd_output
@@ -212,7 +195,7 @@ fn print_runtime_doctor() -> Result<()> {
                         writeln!(stdout, "runtime shared library: MISSING ({line})")?;
                     }
                     anyhow::bail!(
-                        "the embedded Servo binary has missing Linux shared libraries; see bin/fpasobrowser --doctor for source-build guidance"
+                        "the Chromium/CEF host has missing Linux shared libraries; see bin/fpasobrowser --doctor for source-build guidance"
                     );
                 }
             }
@@ -383,7 +366,7 @@ h1 { color:#7dd3fc; margin-bottom:.2rem; } code { color:#facc15; }
 a { color:#7dd3fc; } li { margin:.6rem 0; } .note { color:#a7b1c2; }
 </style></head><body><main>
 <h1>fpasobrowser</h1>
-<p>Embedded Servo terminal web viewer</p>
+<p>Chromium/CEF terminal web viewer</p>
 <p>Press <code>g</code> or click <code>[URL]</code> in the toolbar to open an address.</p>
 <ul>
 <li><a href="https://example.com/">Open example.com</a></li>
@@ -494,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn doctor_option_is_parsed_without_starting_servo() {
+    fn doctor_option_is_parsed_without_starting_the_browser() {
         let cli =
             Cli::try_parse_from(["fpasobrowser", "--doctor"]).expect("parse doctor invocation");
         assert!(cli.doctor);

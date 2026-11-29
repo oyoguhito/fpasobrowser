@@ -7,7 +7,7 @@ use std::io::Write;
 // fpasoterm's Linux / ChromeOS default (14 px font with 1.08 line height)
 // measures close to 8×17 CSS px per terminal cell. The raster must use the
 // same scale as mouse-report cells: a smaller raster leaves a visual gap below
-// the page and maps a visible input/button click to the wrong Servo viewport
+// the page and maps a visible input/button click to the wrong Chromium viewport
 // coordinate. A future device-pixel query can replace this default estimate.
 pub const DEFAULT_CELL_PIXELS: TerminalCellPixels = TerminalCellPixels {
     width: 8,
@@ -34,7 +34,7 @@ impl SixelBackend {
     }
 
     /// Build a SIXEL renderer with the physical terminal cell geometry that
-    /// will also be supplied to Servo for viewport and pointer mapping.
+    /// will also be supplied to Chromium for viewport and pointer mapping.
     #[must_use]
     pub fn with_cell_pixels(cell_pixels: TerminalCellPixels) -> Self {
         Self { cell_pixels }
@@ -114,7 +114,7 @@ fn quantize_pixels(image: &image::RgbaImage) -> Vec<u8> {
 }
 
 fn composite_pixel(pixel: Rgba<u8>) -> [u8; 3] {
-    // Servo screenshots are opaque in normal operation. Composite the rare
+    // Chromium screenshots are opaque in normal operation. Composite the rare
     // transparent pixel over black so every SIXEL cell has a deterministic
     // palette entry instead of depending on terminal background state.
     let alpha = u16::from(pixel[3]);

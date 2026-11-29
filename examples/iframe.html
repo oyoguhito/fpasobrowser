@@ -41,7 +41,7 @@
     <section class="card">
       <p><strong>Keyboard:</strong> press <code>i</code> to focus the field in the embedded page, type text, then press <code>Enter</code>. Use <code>Esc</code> to leave browser input mode.</p>
       <p><strong>Pointer:</strong> click the embedded field or its button. The cyan focus marker must align with the control inside the frame.</p>
-      <p><strong>Links:</strong> click the embedded navigation link. The iframe content changes without replacing this parent page. Link hints remain limited to the top-level document because Servo's offscreen JavaScript binding does not expose a child frame DOM reliably.</p>
+      <p><strong>Links:</strong> click the embedded navigation link. The iframe content changes without replacing this parent page. Link hints are currently limited to the top-level document.</p>
       <iframe src="iframe-child.html" title="Same-origin input test"></iframe>
     </section>
     <p><a href="interaction.html">Return to the interaction test</a></p>

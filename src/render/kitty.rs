@@ -648,7 +648,7 @@ fn compress_rgba(image: &DynamicImage) -> Result<Vec<u8>> {
         .context("finish compressed fpasoterm RGBA graphics payload")
 }
 
-/// Terminal graphics have no browser background beneath them. Servo's Windows
+/// Terminal graphics have no browser background beneath them. Chromium's Windows
 /// software snapshot can retain meaningful RGB values while returning an
 /// all-zero alpha channel. ANSI half-block rendering ignores that alpha, but
 /// PNG and Canvas correctly treat it as fully transparent and leave the

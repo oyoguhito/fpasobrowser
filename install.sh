@@ -60,14 +60,14 @@ install_rust() {
 install_linux_prerequisites() {
     if command -v apt-get >/dev/null 2>&1; then
         as_root apt-get update
-        as_root apt-get install -y build-essential pkg-config libfontconfig1-dev clang mold python3 curl
+        as_root apt-get install -y build-essential cmake clang mold curl bzip2 tar
     elif command -v dnf >/dev/null 2>&1; then
-        as_root dnf install -y gcc-c++ pkgconf-pkg-config fontconfig-devel clang mold python3 curl
+        as_root dnf install -y gcc-c++ cmake clang mold curl bzip2 tar
     elif command -v pacman >/dev/null 2>&1; then
-        as_root pacman -Sy --needed --noconfirm base-devel pkgconf fontconfig clang mold python curl
+        as_root pacman -Sy --needed --noconfirm base-devel cmake clang mold curl bzip2 tar
     else
         echo 'fpasobrowser install: supported Linux package managers are apt, dnf, and pacman.' >&2
-        echo 'Install Python 3, clang, mold, pkg-config, fontconfig development files, curl, and Rust stable, then run ./install.sh --build-only.' >&2
+        echo 'Install a C++ compiler, cmake, curl, bzip2, tar, and Rust stable, then run ./install.sh --build-only.' >&2
         exit 69
     fi
     install_rust
@@ -79,11 +79,11 @@ install_macos_prerequisites() {
         xcode-select --install
         exit 75
     fi
-    if ! command -v python3 >/dev/null 2>&1; then
+    if ! command -v cmake >/dev/null 2>&1; then
         if command -v brew >/dev/null 2>&1; then
-            brew install python
+            brew install cmake
         else
-            echo 'fpasobrowser install: Python 3 is missing. Install it (for example: brew install python), then rerun this command.' >&2
+            echo 'fpasobrowser install: CMake is missing. Install it (for example: brew install cmake), then rerun this command.' >&2
             exit 127
         fi
     fi

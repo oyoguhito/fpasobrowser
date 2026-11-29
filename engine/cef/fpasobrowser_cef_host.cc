@@ -254,6 +254,12 @@ class HostApp final : public CefApp {
   void OnBeforeCommandLineProcessing(
       const CefString& /*process_type*/,
       CefRefPtr<CefCommandLine> command_line) override {
+    // `CefSettings::no_sandbox` is the lifecycle-level setting. Propagate the
+    // matching Chromium switch explicitly as well: CEF executes renderer and
+    // GPU subprocesses before the browser process has initialized settings.
+    // This is required for terminal/RDP deployments and constrained Linux
+    // containers where user namespaces or the setuid sandbox are unavailable.
+    command_line->AppendSwitch("no-sandbox");
     // fpasobrowser has no native browser window. Retain CEF's windowless
     // compositor rather than Chromium's separate `--headless` compositor:
     // on current Linux CEF builds the latter can load a page successfully but

@@ -43,7 +43,8 @@ host intentionally uses CEF's windowless compositor rather than Chromium's
 separate `--headless` compositor: current Linux CEF builds can load a document
 in `--headless` mode without ever delivering `CefRenderHandler::OnPaint`.
 Use `--cache-path <absolute-directory>` to select an isolated Chromium profile;
-the future Rust launcher will provide a per-user persistent path.
+the Rust client uses a per-user persistent path unless `FPASOBROWSER_CEF_CACHE`
+overrides it.
 
 ## Native-host protocol
 
@@ -85,7 +86,6 @@ and `CREDITS.html` together with the complete matching `Release/` and
 way to add those files to an fpasobrowser artifact; it checks the required
 notice files before returning.
 
-The CEF host is currently an engine migration component. The Servo engine
-remains the default until the Rust adapter has passed the same navigation,
-form-input, and terminal-frame tests on Linux, macOS, and Windows. This avoids
-replacing a working release path with an unverified browser runtime.
+CEF is the fpasobrowser browser runtime. The Rust adapter and release pipeline
+must continue to pass navigation, form-input, and terminal-frame tests on
+Linux, macOS, and Windows before each release.

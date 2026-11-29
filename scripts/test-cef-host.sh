@@ -37,7 +37,7 @@ bash scripts/stage-cef-runtime.sh "$cef_root" "$runtime_dir"
 (
   cd "$runtime_dir"
   timeout 45 ./fpasobrowser-cef-host \
-    --url "file://${root_dir}/examples/servo-test.html" \
+    --url "file://${root_dir}/examples/cef-test.html" \
     --width 640 \
     --height 360 \
     --cache-path "$smoke_cache" \

@@ -1,7 +1,7 @@
 /target/
 **/*.rs.bk
 /page.png
-/servo-offscreen.png
+/cef-offscreen.png
 /artifacts/
 
 # The global developer ignore list excludes generic bin/ directories. Keep the

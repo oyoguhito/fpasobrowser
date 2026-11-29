@@ -37,12 +37,12 @@ const ACTION_REDRAW_INTERVAL: Duration = Duration::from_millis(350);
 // notch.
 const SCROLL_REDRAW_DELAY: Duration = Duration::from_millis(180);
 // A navigation can outlive the short action redraw burst (for example when a
-// page starts a redirect after a click). Once Servo reports `loading`, keep
+// page starts a redirect after a click). Once the browser reports `loading`, keep
 // sampling frames until it reports completion rather than leaving an old page
 // visible after a fixed number of attempts.
 const LOADING_REDRAW_INTERVAL: Duration = Duration::from_millis(500);
-// Servo's offscreen WebView can briefly report `Complete` between an
-// explicitly requested link load and the destination's first software frame.
+// The browser can briefly report `Complete` between an explicitly requested
+// link load and the destination's first rendered frame.
 // Keep probing through that gap even when its transient load state says ready.
 const DIRECT_NAVIGATION_REDRAW_INTERVAL: Duration = Duration::from_millis(500);
 const DIRECT_NAVIGATION_REDRAW_SAMPLES: u8 = 16;
@@ -53,8 +53,8 @@ const DIRECT_NAVIGATION_REDRAW_SAMPLES: u8 = 16;
 // when that sampled frame is unchanged.
 const SIXEL_LOADING_REDRAW_INTERVAL: Duration = Duration::from_millis(850);
 const INPUT_REDRAW_DELAY: Duration = Duration::from_millis(90);
-// The first SoftwareRenderingContext read can still contain the platform
-// surface's white clear colour even after Servo has accepted a navigation.
+// The first sidecar screenshot can still contain the platform surface's white
+// clear colour immediately after a navigation.
 // Take a couple of inexpensive follow-up samples at startup: if that first
 // frame was only the unpainted surface, the actual page replaces it without
 // waiting for a keypress, mouse event, or terminal resize. Identical images
@@ -71,17 +71,16 @@ const FOCUS_BLUR_TIMEOUT: Duration = Duration::from_millis(350);
 const INPUT_MODE_KEY_SUPPRESS_WINDOW: Duration = Duration::from_millis(350);
 // A key or pointer activation can synchronously start page navigation. It
 // needs more than a regular editing key, but an incomplete reply is not
-// evidence that the single Servo owner thread has died.
+// evidence that the browser sidecar has died.
 const PAGE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(4);
 // Keyboard scrolling remains a useful page-sized movement, but wheel events
 // arrive in several terminal reports for one physical notch. Keep the latter
 // deliberately smaller so one wheel gesture does not skip interactive content.
 const KEY_SCROLL_PIXELS: i64 = 160;
 const WHEEL_SCROLL_PIXELS: i64 = 96;
-// Servo's screenshot and DOM-query paths can legitimately wait for a frame
-// after a click or a navigation. This must exceed FRAME_WAIT_STEPS in the
-// engine; otherwise Tokio abandons its reply while the engine is still healthy
-// and the UI incorrectly enters the disconnected screen.
+// Screenshot and DOM-query paths can legitimately wait for a frame after a
+// click or navigation. Keep this longer than ordinary input so the UI does
+// not mistake a slow page for a disconnected sidecar.
 const REDRAW_TIMEOUT: Duration = Duration::from_secs(12);
 const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(35);
 const RELAUNCH_TIMEOUT: Duration = Duration::from_secs(12);
@@ -116,7 +115,7 @@ pub struct AppOptions {
     pub capture_only: bool,
     /// Optional physical geometry override for the SIXEL backend. It is kept
     /// outside BrowserOptions until the renderer has been selected, then the
-    /// exact same value is supplied to Servo for pointer/viewport alignment.
+    /// exact same value is supplied to Chromium for pointer/viewport alignment.
     pub sixel_cell_pixels: Option<TerminalCellPixels>,
     /// Controls how many terminal rows remain outside the rendered page.
     pub ui_chrome: UiChrome,
@@ -300,7 +299,7 @@ pub async fn run(url: Url, backend_choice: BackendChoice, options: AppOptions) -
                     // The first Kitty frame is not written until BrowserClient
                     // has reported ready.  Make that boundary explicit: a
                     // terminal-side black view with this line is an embedded
-                    // Servo/runtime failure, not a Kitty decode failure.
+                    // browser/runtime failure, not a Kitty decode failure.
                     eprintln!(
                         "fpasobrowser debug: browser run failed before a Kitty frame: {error:#}"
                     );
@@ -324,25 +323,14 @@ pub async fn run(url: Url, backend_choice: BackendChoice, options: AppOptions) -
     }
 }
 
-/// Stop Servo on its owner thread before an interactive process exits.
-///
-/// This is deliberately awaited rather than relying on `BrowserClient::drop`:
-/// an unjoined Servo thread can still own Mozilla synchronization primitives
-/// while C/C++ process teardown starts, which has produced a segmentation
-/// fault after the terminal viewer itself disappeared. The engine loop checks
-/// its command channel at most once per frame interval, so a healthy shutdown
-/// completes promptly and returns the shell to its prompt cleanly.
+/// Stop the Chromium sidecar before an interactive process exits.
 async fn shutdown_browser_on_exit(
     terminal: &mut Terminal,
     size: crate::render::RenderSize,
     browser: BrowserClient,
 ) {
-    // Joining the Servo owner thread is intentionally safe rather than a
-    // process-level shortcut: terminating while its native resources are
-    // still live previously produced a Mozilla mutex error and a crash. Make
-    // that wait explicit to the person using the terminal. A second message
-    // after a second distinguishes a normal short shutdown from a page/engine
-    // operation that is still unwinding.
+    // CEF shutdown is asynchronous. Keep the terminal status explicit while
+    // its host and child processes release their profile and renderer state.
     let _ = show_working(terminal, size, "closing embedded browser safely");
     let shutdown = browser.shutdown();
     tokio::pin!(shutdown);
@@ -351,21 +339,16 @@ async fn shutdown_browser_on_exit(
     let result = tokio::select! {
         result = &mut shutdown => result,
         _ = &mut still_waiting => {
-            let _ = show_working(terminal, size, "still closing Servo; please wait");
+            let _ = show_working(terminal, size, "still closing browser; please wait");
             shutdown.await
         }
     };
     if let Err(error) = result {
-        eprintln!("fpasobrowser: embedded Servo shutdown failed: {error:#}");
+        eprintln!("fpasobrowser: embedded browser shutdown failed: {error:#}");
     }
 }
 
-/// Show that the single Servo owner thread is processing a request.
-///
-/// Commands are intentionally serialized: a screenshot, DOM query, or safe
-/// engine shutdown must finish on that thread before the next terminal event
-/// can be handled. Keeping this status outside the page image makes a delayed
-/// `q`/Ctrl+Q visibly different from a frozen terminal.
+/// Show that the serialized browser protocol is processing a request.
 fn working_status(operation: &str) -> String {
     format!("[working] {operation}")
 }
@@ -384,11 +367,11 @@ fn show_working(
 }
 
 /// The alternate-screen transition can briefly expose the previous PTY
-/// geometry through a multiplexer.  Launching Servo with that stale 80x24-ish
+/// geometry through a multiplexer. Launching Chromium with that stale 80x24-ish
 /// size makes its first Kitty placement fill only part of the actual pane, so
 /// the first page appears oversized until any later input causes a resize.
 ///
-/// Wait for two identical samples before creating Servo.  This is deliberately
+/// Wait for two identical samples before creating the browser. This is deliberately
 /// a small, bounded startup delay; normal terminals settle after the first
 /// sample, while fpasoterm/Herdr gets enough time to apply its pane geometry.
 async fn settled_initial_terminal_size(terminal: &Terminal) -> Result<crate::render::RenderSize> {
@@ -1125,8 +1108,8 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                     }
                     Ok(Err(error)) => {
                         // A page-side focus query can fail independently of
-                        // Servo's command channel (notably during an iframe
-                        // focus transition). Keep the live browser and its
+                        // browser protocol (notably during an iframe focus
+                        // transition). Keep the live browser and its
                         // keyboard navigation available instead of replacing
                         // the page with the disconnected recovery screen.
                         message = format!(
@@ -1908,9 +1891,8 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             diagnostics.record(format!(
                                 "TIMEOUT app click cell={column},{row} after {PAGE_ACTIVATION_TIMEOUT:?}"
                             ));
-                            // A delayed Servo click can still finish on its
-                            // owner thread (for example while creating an
-                            // auxiliary WebView). Never launch the current
+                            // A delayed Chromium click can still finish in
+                            // its sidecar. Never launch the current
                             // URL automatically here: `file:` URLs may be
                             // associated with a terminal application, and
                             // the explicit o/v command remains available
@@ -1987,7 +1969,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                                         "activated search suggestion {column},{row}; waiting for page or Enter to submit, Esc normal{focus_detail}{popup_detail}"
                                     );
                                 } else if outcome.iframe {
-                                    // Servo can keep keyboard focus in the
+                                    // Chromium can keep keyboard focus in the
                                     // child browsing context while the parent
                                     // document only exposes its iframe
                                     // element. Preserve browser input mode so
@@ -2100,7 +2082,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
             Command::MousePrimaryDrag { .. } | Command::MousePrimaryUp { .. } => {
                 // `normalize_primary_mouse_command` converts an orphaned
                 // Drag/Up to Click. Remaining events belong to an activation
-                // that was already sent to Servo, so ignore them.
+                // that was already sent to Chromium, so ignore them.
             }
             Command::None => {}
         }
@@ -2282,13 +2264,10 @@ async fn relaunch_browser(
     _size: crate::render::RenderSize,
     _state: &PageState,
 ) -> Result<()> {
-    // Servo 0.8 initializes process-global options in `Servo::new`. A second
-    // `ServoBuilder::build()` after any successful launch therefore panics
-    // with `Already initialized: Opts {{ ... }}`. Recovery must first reuse
-    // the existing owner thread: if that engine is merely busy, reload gives
-    // it a fresh frame; if it has stopped, its precise error is returned and
-    // the user can restart this process cleanly.
-    browser.reload().await
+    let replacement =
+        BrowserClient::launch(_size, _browser_options.clone(), _state.url.clone()).await?;
+    let previous = std::mem::replace(browser, replacement);
+    previous.shutdown().await
 }
 
 async fn capture_only(url: Url, options: AppOptions) -> Result<()> {
@@ -2526,10 +2505,10 @@ fn draw_diagnostics_overlay(
     Ok(())
 }
 
-/// Summarize enough source pixels to distinguish an all-black Servo capture
+/// Summarize enough source pixels to distinguish an all-black browser capture
 /// from a compositor/presentation failure without writing page pixels to the
 /// diagnostic log. The Kitty renderer makes its final terminal image opaque;
-/// alpha counts here describe the frame as Servo delivered it.
+/// alpha counts here describe the frame as delivered by the browser sidecar.
 fn frame_debug_summary(image: &DynamicImage) -> FrameDebugSummary {
     const MAX_SAMPLES: usize = 4096;
 
@@ -2943,7 +2922,7 @@ fn draw_help_panel(terminal: &mut Terminal, size: crate::render::RenderSize) -> 
         "Tabs: click a visible label to switch; click its × to close (the final tab is kept)",
         "Page: click page | wheel scroll | j/k or Up/Down scroll | Tab/Shift+Tab focus | Enter activate | f link hints",
         "Input: i enters input mode; the page focus ring is used when available, otherwise cyan marks focus; Tab/Shift+Tab moves it; Esc blurs",
-        "Status: [working] means Servo is processing one request; q works in normal mode, Ctrl+Q works in every mode after it completes",
+        "Status: [working] means Chromium is processing one request; q works in normal mode, Ctrl+Q works in every mode after it completes",
     ];
     let start = size.rows.saturating_sub(lines.len() as u16 + 1);
     for (offset, line) in lines.iter().enumerate() {
