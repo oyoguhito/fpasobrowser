@@ -5,4 +5,4 @@ jobs = 3
 # Use mold through clang on Linux/ChromeOS Linux.
 [target.'cfg(target_os = "linux")']
 linker = "clang"
-rustflags = ["-C", "link-arg=-fuse-ld=/usr/bin/mold"]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

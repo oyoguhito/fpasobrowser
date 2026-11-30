@@ -153,14 +153,19 @@ fn print_runtime_doctor() -> Result<()> {
     } else {
         "fpasobrowser-cef-host"
     };
+    #[cfg(target_os = "macos")]
+    let resources_directory = cef_runtime
+        .join("Chromium Embedded Framework.framework")
+        .join("Resources");
+    #[cfg(not(target_os = "macos"))]
+    let resources_directory = cef_runtime.clone();
     let mut missing = Vec::new();
-    for name in [
-        host_name,
-        "icudtl.dat",
-        "CEF_LICENSE.txt",
-        "CEF_CREDITS.html",
+    for (name, path) in [
+        (host_name, cef_runtime.join(host_name)),
+        ("icudtl.dat", resources_directory.join("icudtl.dat")),
+        ("CEF_LICENSE.txt", cef_runtime.join("CEF_LICENSE.txt")),
+        ("CEF_CREDITS.html", cef_runtime.join("CEF_CREDITS.html")),
     ] {
-        let path = cef_runtime.join(name);
         if path.is_file() {
             writeln!(stdout, "CEF runtime {name}: OK ({})", path.display())?;
         } else {

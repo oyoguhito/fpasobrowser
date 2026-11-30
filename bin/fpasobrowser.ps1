@@ -56,7 +56,7 @@ function Invoke-FpasobrowserDoctor {
     foreach ($tool in @("cargo", "cmake", "tar.exe")) {
         $command = Resolve-FpasobrowserCommand $tool
         if ($command) {
-            Write-Host "  OK      $tool: $($command.Source)"
+            Write-Host "  OK      ${tool}: $($command.Source)"
         } else {
             Write-Host "  MISSING $tool is required to build the Chromium/CEF runtime."
             $missing = $true

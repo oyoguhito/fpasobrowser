@@ -21,13 +21,21 @@ case "$platform" in
   *) binary="target/release/fpasobrowser"; host="target/cef-host/bin/fpasobrowser-cef-host" ;;
 esac
 runtime_dir="$(dirname "$host")"
-for required in "$binary" "$host" "$runtime_dir/icudtl.dat" \
-  "$runtime_dir/CEF_LICENSE.txt" "$runtime_dir/CEF_CREDITS.html"; do
+for required in "$binary" "$host" "$runtime_dir/CEF_LICENSE.txt" \
+  "$runtime_dir/CEF_CREDITS.html"; do
   if [[ ! -f "$required" ]]; then
     echo "required release file is missing: $required" >&2
     exit 1
   fi
 done
+if [[ -f "$runtime_dir/icudtl.dat" ]]; then
+  runtime_data_entry="cef/icudtl.dat"
+elif [[ -f "$runtime_dir/Chromium Embedded Framework.framework/Resources/icudtl.dat" ]]; then
+  runtime_data_entry="cef/Chromium Embedded Framework.framework/Resources/icudtl.dat"
+else
+  echo "required release file is missing: CEF icudtl.dat" >&2
+  exit 1
+fi
 
 bash scripts/collect-third-party-licenses.sh
 
@@ -52,7 +60,7 @@ tar -C "$(dirname "$staging_root")" -czf "$archive" "$archive_name"
 
 for entry in \
   "$archive_name/cef/$(basename "$host")" \
-  "$archive_name/cef/icudtl.dat" \
+  "$archive_name/$runtime_data_entry" \
   "$archive_name/cef/CEF_LICENSE.txt" \
   "$archive_name/cef/CEF_CREDITS.html"; do
   tar -tzf "$archive" | grep -Fqx "$entry" || {

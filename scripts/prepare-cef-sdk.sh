@@ -64,12 +64,17 @@ fi
 
 tar -xjf "$temporary_archive" -C "$temporary_root"
 extracted_root="$temporary_root/${archive_name%.tar.bz2}"
-for required in include libcef_dll Release Resources LICENSE.txt CREDITS.html; do
+for required in include libcef_dll Release LICENSE.txt CREDITS.html; do
   if [[ ! -e "$extracted_root/$required" ]]; then
     echo "CEF SDK is missing required path: $required" >&2
     exit 1
   fi
 done
+if [[ ! -d "$extracted_root/Resources" && \
+      ! -d "$extracted_root/Release/Chromium Embedded Framework.framework/Resources" ]]; then
+  echo "CEF SDK is missing Resources/ (including the macOS framework layout)" >&2
+  exit 1
+fi
 
 # Do not replace an existing SDK until the new one is fully checked. A
 # versioned SDK directory that exists without the matching provenance marker

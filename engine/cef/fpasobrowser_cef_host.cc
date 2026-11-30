@@ -787,12 +787,21 @@ int main(int argc, char* argv[]) {
   settings.no_sandbox = true;
   settings.windowless_rendering_enabled = true;
   settings.log_severity = LOGSEVERITY_WARNING;
-  // CEF's Linux defaults are relative to the current working directory. The
-  // Rust launcher may be invoked from any directory, so bind resources to the
-  // verified runtime staged beside this executable instead.
-  CefString(&settings.resources_dir_path) = runtime_directory.string();
+  // CEF defaults resource paths relative to the current working directory.
+  // The Rust launcher may be invoked from any directory, so bind resources to
+  // the verified runtime staged beside this executable instead. macOS keeps
+  // CEF resources inside its framework rather than beside the host binary.
+  auto resources_directory = runtime_directory;
+#if defined(__APPLE__)
+  const auto framework_resources =
+      runtime_directory / "Chromium Embedded Framework.framework" / "Resources";
+  if (std::filesystem::is_directory(framework_resources)) {
+    resources_directory = framework_resources;
+  }
+#endif
+  CefString(&settings.resources_dir_path) = resources_directory.string();
   CefString(&settings.locales_dir_path) =
-      (runtime_directory / "locales").string();
+      (resources_directory / "locales").string();
   CefString(&settings.root_cache_path) = absolute_cache_path.string();
 
   if (!CefInitialize(main_args, settings, app, nullptr)) {
