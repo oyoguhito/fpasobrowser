@@ -30,6 +30,22 @@ list(APPEND CMAKE_MODULE_PATH "${CEF_ROOT}/cmake")
 find_package(CEF REQUIRED)
 include_directories(${CEF_INCLUDE_PATH})
 
+# CEF's Apple distribution is a framework.  Its generated CMake metadata can
+# leave the per-configuration library variables empty on newer Apple runners,
+# even though the framework binary is present.  Resolve that documented
+# framework location explicitly so ADD_LOGICAL_TARGET receives real Debug and
+# Release locations on both Intel and Apple Silicon machines.
+if(APPLE)
+  set(CEF_MACOS_FRAMEWORK_BINARY
+    "${CEF_ROOT}/Release/Chromium Embedded Framework.framework/Chromium Embedded Framework")
+  if(NOT EXISTS "${CEF_MACOS_FRAMEWORK_BINARY}")
+    message(FATAL_ERROR
+      "CEF macOS framework binary is missing: ${CEF_MACOS_FRAMEWORK_BINARY}")
+  endif()
+  set(CEF_LIB_DEBUG "${CEF_MACOS_FRAMEWORK_BINARY}")
+  set(CEF_LIB_RELEASE "${CEF_MACOS_FRAMEWORK_BINARY}")
+endif()
+
 # Define CEF's imported shared library target for the active build
 # configuration before the host links against it.
 ADD_LOGICAL_TARGET("libcef_lib" "${CEF_LIB_DEBUG}" "${CEF_LIB_RELEASE}")
@@ -43,6 +59,12 @@ add_subdirectory(
 
 add_executable(fpasobrowser-cef-host fpasobrowser_cef_host.cc)
 target_compile_features(fpasobrowser-cef-host PRIVATE cxx_std_20)
+if(WIN32)
+  target_compile_definitions(fpasobrowser-cef-host PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+  )
+endif()
 target_link_libraries(fpasobrowser-cef-host PRIVATE
   libcef_lib
   libcef_dll_wrapper

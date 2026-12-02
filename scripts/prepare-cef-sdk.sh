@@ -52,8 +52,17 @@ cleanup() {
 trap cleanup EXIT
 
 printf 'downloading CEF SDK %s (%s)\n' "$cef_version" "$platform" >&2
-curl -fL --retry 3 --retry-delay 2 "$archive_url" -o "$temporary_archive"
-curl -fL --retry 3 --retry-delay 2 "${archive_url}.sha1" -o "$temporary_checksum"
+# The CEF archive is several hundred MiB. GitHub-hosted runners occasionally
+# receive an HTTP/2 GOAWAY from the CDN partway through it, which curl 8
+# reports as exit 16 rather than one of its default retryable errors. Pin the
+# transfer to HTTP/1.1 and resume the temporary download on every retry. The
+# checksum below remains the authority before an SDK can be installed.
+curl --fail --location --http1.1 \
+  --continue-at - --retry 5 --retry-all-errors --retry-delay 2 \
+  "$archive_url" --output "$temporary_archive"
+curl --fail --location --http1.1 \
+  --retry 5 --retry-all-errors --retry-delay 2 \
+  "${archive_url}.sha1" --output "$temporary_checksum"
 
 expected_sha1="$(awk 'NF { print $1; exit }' "$temporary_checksum")"
 actual_sha1="$(sha1sum "$temporary_archive" | awk '{print $1}')"

@@ -9,6 +9,19 @@
 // CI prove that a downloaded CEF runtime can create an off-screen Chromium
 // surface before it becomes fpasobrowser's default engine.
 
+#if defined(_WIN32)
+// Windows headers define min/max macros unless NOMINMAX is set.  Those macros
+// corrupt CEF's std::numeric_limits calls when its headers are parsed by MSVC.
+// Define this before including either Windows or CEF headers.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "include/cef_app.h"
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
@@ -742,7 +755,11 @@ class OffscreenClient final : public CefClient,
 }  // namespace
 
 int main(int argc, char* argv[]) {
+#if defined(_WIN32)
+  CefMainArgs main_args(::GetModuleHandle(nullptr));
+#else
   CefMainArgs main_args(argc, argv);
+#endif
   CefRefPtr<HostApp> app = new HostApp;
   // Chromium re-executes this binary for zygote, GPU, renderer and utility
   // processes, passing `--type=...` and private switches. Let CEF consume
