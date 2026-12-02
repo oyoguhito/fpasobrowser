@@ -56,9 +56,12 @@ printf 'downloading CEF SDK %s (%s)\n' "$cef_version" "$platform" >&2
 # receive an HTTP/2 GOAWAY from the CDN partway through it, which curl 8
 # reports as exit 16 rather than one of its default retryable errors. Pin the
 # transfer to HTTP/1.1 and resume the temporary download on every retry. The
-# checksum below remains the authority before an SDK can be installed.
+# CDN may terminate a healthy transfer after only tens of MiB, so the archive
+# needs enough retries to complete a 650 MiB Linux SDK as a sequence of
+# verified-at-the-end ranges. The checksum below remains the authority before
+# an SDK can be installed.
 curl --fail --location --http1.1 \
-  --continue-at - --retry 5 --retry-all-errors --retry-delay 2 \
+  --continue-at - --retry 40 --retry-all-errors --retry-delay 1 \
   "$archive_url" --output "$temporary_archive"
 curl --fail --location --http1.1 \
   --retry 5 --retry-all-errors --retry-delay 2 \
