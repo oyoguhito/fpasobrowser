@@ -58,6 +58,11 @@ add_subdirectory(
 )
 
 add_executable(fpasobrowser-cef-host fpasobrowser_cef_host.cc)
+# CEF publishes its Windows wrapper and static runtime libraries with the
+# runtime selected by CEF_RUNTIME_LIBRARY_FLAG (currently /MT). Apply the
+# SDK's canonical executable settings so this host uses the same runtime;
+# CMake's default /MD otherwise causes an LNK2038 mismatch at link time.
+SET_EXECUTABLE_TARGET_PROPERTIES(fpasobrowser-cef-host)
 target_compile_features(fpasobrowser-cef-host PRIVATE cxx_std_20)
 if(WIN32)
   target_compile_definitions(fpasobrowser-cef-host PRIVATE

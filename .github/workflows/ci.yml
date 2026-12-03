@@ -52,7 +52,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake curl bzip2 tar libx11-dev
+          sudo apt-get install -y clang cmake curl bzip2 tar libx11-dev xvfb xauth
 
       - name: Cache Cargo target and registry
         uses: Swatinem/rust-cache@v2
@@ -112,7 +112,7 @@ jobs:
       - name: Smoke test CEF host
         if: runner.os == 'Linux'
         shell: bash
-        run: bash scripts/test-cef-host.sh
+        run: xvfb-run --auto-servernum bash scripts/test-cef-host.sh
 
       - name: Build release binary
         run: cargo build --locked --release

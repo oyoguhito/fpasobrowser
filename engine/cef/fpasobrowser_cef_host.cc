@@ -35,6 +35,7 @@
 #include "include/wrapper/cef_closure_task.h"
 
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -42,6 +43,8 @@
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -67,13 +70,22 @@ void PrintUsage() {
          "(--dump-bmp PATH | --serve-stdio)\n";
 }
 
+template <typename Integer>
+bool ParseStrictInteger(std::string_view text, Integer* value) {
+  if (text.empty()) {
+    return false;
+  }
+  const char* const begin = text.data();
+  const char* const end = begin + text.size();
+  const auto [next, error] = std::from_chars(begin, end, *value);
+  return error == std::errc{} && next == end;
+}
+
 std::optional<int> ParseDimension(const char* value) {
-  try {
-    const int parsed = std::stoi(value);
-    if (parsed >= 1 && parsed <= 16'384) {
-      return parsed;
-    }
-  } catch (const std::exception&) {
+  int parsed = 0;
+  if (value != nullptr && ParseStrictInteger(value, &parsed) &&
+      parsed >= 1 && parsed <= 16'384) {
+    return parsed;
   }
   return std::nullopt;
 }
@@ -452,22 +464,17 @@ class OffscreenClient final : public CefClient,
         payload.find('\t', separator + 1U) != std::string::npos) {
       return false;
     }
-    try {
-      std::size_t x_consumed = 0;
-      std::size_t y_consumed = 0;
-      const int parsed_x = std::stoi(payload.substr(0, separator), &x_consumed);
-      const int parsed_y =
-          std::stoi(payload.substr(separator + 1U), &y_consumed);
-      if (x_consumed != separator ||
-          y_consumed != payload.size() - separator - 1U) {
-        return false;
-      }
-      *x = parsed_x;
-      *y = parsed_y;
-      return true;
-    } catch (const std::exception&) {
+    int parsed_x = 0;
+    int parsed_y = 0;
+    if (!ParseStrictInteger(std::string_view(payload).substr(0, separator),
+                            &parsed_x) ||
+        !ParseStrictInteger(std::string_view(payload).substr(separator + 1U),
+                            &parsed_y)) {
       return false;
     }
+    *x = parsed_x;
+    *y = parsed_y;
+    return true;
   }
 
   static std::optional<std::pair<std::string, std::uint32_t>> ParseKey(
@@ -480,16 +487,13 @@ class OffscreenClient final : public CefClient,
     if (separator == std::string::npos) {
       return std::make_pair(name, 0U);
     }
-    try {
-      std::size_t consumed = 0;
-      const auto modifiers = std::stoul(payload.substr(separator + 1U), &consumed);
-      if (consumed != payload.size() - separator - 1U || modifiers > 15U) {
-        return std::nullopt;
-      }
-      return std::make_pair(name, static_cast<std::uint32_t>(modifiers));
-    } catch (const std::exception&) {
+    std::uint32_t modifiers = 0;
+    if (!ParseStrictInteger(std::string_view(payload).substr(separator + 1U),
+                            &modifiers) ||
+        modifiers > 15U) {
       return std::nullopt;
     }
+    return std::make_pair(name, modifiers);
   }
 
   static std::optional<int> KeyCodeForName(const std::string& name) {
@@ -698,9 +702,7 @@ class OffscreenClient final : public CefClient,
     }
     if (command == "scroll") {
       int delta_y = 0;
-      try {
-        delta_y = std::stoi(payload);
-      } catch (const std::exception&) {
+      if (!ParseStrictInteger(payload, &delta_y)) {
         EmitProtocol(id + "\terror\tscroll requires an integer delta");
         return;
       }
