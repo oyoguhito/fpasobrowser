@@ -53,6 +53,10 @@ Windows:
 
 source launcherはRust binaryとCEF hostのどちらかが更新された場合にbuildし直します。
 `--build`はUIを起動せずbuild、`--rebuild`は強制更新、`--doctor`はnative前提条件を確認します。
+Git worktreeでは、globalに`CARGO_TARGET_DIR`が設定されていても各worktreeの`target/`を
+使用します。`--rebuild`はそのworktreeの生成済みCEF host cacheとRust package outputだけを
+resetし、checksum検証済みCEF SDK downloadは維持します。worktreeごとの別のbuild directoryを
+明示する必要がある場合だけ`FPASOBROWSER_BUILD_DIR`を設定してください。
 
 LinuxでCEF hostだけを確認するには次を実行します。
 

@@ -56,7 +56,12 @@ Windows:
 
 The source launchers rebuild both the Rust binary and CEF host when either
 side changes. `--build` builds without starting the terminal UI;
-`--rebuild` forces a refresh; `--doctor` checks the native prerequisites.
+`--rebuild` forces a refresh; `--doctor` checks the native prerequisites. Each
+Git worktree uses its own `target/` directory even when `CARGO_TARGET_DIR` is
+set globally. `--rebuild` resets only that worktree's generated CEF host cache
+and Rust package output; its checksum-verified CEF SDK download is retained.
+Set `FPASOBROWSER_BUILD_DIR` only when an explicit alternate per-worktree build
+directory is required.
 
 For an explicit CEF build and smoke test on Linux:
 

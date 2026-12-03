@@ -1,8 +1,22 @@
 use std::{env, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=.git/HEAD");
-    println!("cargo:rerun-if-changed=.git/index");
+    // `.git` is a directory in the primary checkout but a text gitdir file in
+    // a linked worktree. Ask Git for the actual metadata paths so Cargo can
+    // rebuild version information in either layout without treating
+    // `.git/HEAD` as a missing path.
+    for metadata in ["HEAD", "index"] {
+        if let Some(path) = Command::new("git")
+            .args(["rev-parse", "--git-path", metadata])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .filter(|path| !path.is_empty())
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
 
     let commit = Command::new("git")

@@ -2,8 +2,19 @@
 $ErrorActionPreference = "Stop"
 
 $repoDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$binary = if ($env:FPASOBROWSER_BINARY) { $env:FPASOBROWSER_BINARY } else { Join-Path $repoDir "target\debug\fpasobrowser.exe" }
-$cefHost = if ($env:FPASOBROWSER_CEF_HOST) { $env:FPASOBROWSER_CEF_HOST } else { Join-Path $repoDir "target\cef-host\bin\fpasobrowser-cef-host.exe" }
+$buildRoot = if ($env:FPASOBROWSER_BUILD_DIR) {
+    $configured = $env:FPASOBROWSER_BUILD_DIR
+    if (-not [System.IO.Path]::IsPathRooted($configured)) {
+        $configured = Join-Path $repoDir $configured
+    }
+    [System.IO.Path]::GetFullPath($configured)
+} else {
+    Join-Path $repoDir "target"
+}
+$cefBuildDirectory = Join-Path $buildRoot "cef-host"
+$cefCacheDirectory = Join-Path $buildRoot "cef"
+$binary = if ($env:FPASOBROWSER_BINARY) { $env:FPASOBROWSER_BINARY } else { Join-Path $buildRoot "debug\fpasobrowser.exe" }
+$cefHost = if ($env:FPASOBROWSER_CEF_HOST) { $env:FPASOBROWSER_CEF_HOST } else { Join-Path $cefBuildDirectory "bin\fpasobrowser-cef-host.exe" }
 
 function Resolve-FpasobrowserCommand([string]$Name) {
     $command = Get-Command $Name -ErrorAction SilentlyContinue
@@ -50,6 +61,38 @@ function Test-FpasobrowserNeedsBuild {
     return $false
 }
 
+function Reset-FpasobrowserCefBuild {
+    # CMake records absolute SDK and compiler paths. A worktree must never
+    # reuse that native build directory after a cancelled build or a switch
+    # from another worktree. Keep the verified CEF download cache intact: only
+    # generated host objects and CMake metadata are discarded.
+    if (Test-Path -LiteralPath $cefBuildDirectory -PathType Container) {
+        Write-Host "fpasobrowser: removing the local CEF host build cache..."
+        Remove-Item -LiteralPath $cefBuildDirectory -Force -Recurse
+    }
+}
+
+function Invoke-FpasobrowserCefBuild {
+    param(
+        [Parameter(Mandatory = $true)]$Cmake,
+        [Parameter(Mandatory = $true)][string]$SdkRoot,
+        [bool]$RetryAfterReset = $true
+    )
+
+    & $Cmake.Source -S (Join-Path $repoDir "engine\cef") -B $cefBuildDirectory "-DCEF_ROOT=$SdkRoot" -DCMAKE_BUILD_TYPE=Release
+    if ($LASTEXITCODE -eq 0) {
+        & $Cmake.Source --build $cefBuildDirectory --config Release --target fpasobrowser-cef-host --parallel 3
+    }
+    if ($LASTEXITCODE -eq 0) { return }
+    if ($RetryAfterReset) {
+        Write-Host "fpasobrowser: CEF host build was not reusable; rebuilding its local worktree cache once..."
+        Reset-FpasobrowserCefBuild
+        Invoke-FpasobrowserCefBuild -Cmake $Cmake -SdkRoot $SdkRoot -RetryAfterReset $false
+        return
+    }
+    throw "fpasobrowser: CEF host build failed after resetting $cefBuildDirectory. Run .\fpasobrowser.cmd --doctor to check the Windows C++ toolchain."
+}
+
 function Invoke-FpasobrowserDoctor {
     Write-Host "fpasobrowser doctor (Windows Chromium/CEF source checkout)"
     $missing = $false
@@ -74,6 +117,7 @@ function Invoke-FpasobrowserDoctor {
     } else {
         Write-Host "  INFO    matching CEF runtime will be downloaded and staged on the first source build."
     }
+    Write-Host "  OK      worktree build directory: $buildRoot"
     if ($missing) {
         Write-Host "result: prerequisites are missing. Install the listed items, reopen PowerShell, and run .\fpasobrowser.cmd --doctor again."
         return $false
@@ -105,21 +149,30 @@ if ($needsBuild) {
         Write-Host "fpasobrowser: building the local Chromium/CEF runtime (first build downloads CEF)..."
     }
     Push-Location $repoDir
+    $hadCargoTargetDirectory = Test-Path Env:CARGO_TARGET_DIR
+    $previousCargoTargetDirectory = $env:CARGO_TARGET_DIR
+    # A globally configured CARGO_TARGET_DIR commonly points at the primary
+    # checkout. Force Cargo and CMake outputs below this worktree instead so a
+    # --rebuild cannot link objects generated against another checkout.
+    $env:CARGO_TARGET_DIR = $buildRoot
     try {
         if ($forceRebuild) {
             & $cargo.Source clean -p fpasobrowser
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Reset-FpasobrowserCefBuild
         }
-        & (Join-Path $repoDir "scripts\prepare-cef-sdk.ps1")
-        $sdkRoot = (Get-Content -LiteralPath (Join-Path $repoDir "target\cef\SDK_ROOT") -Raw).Trim()
-        & $cmake.Source -S engine/cef -B target/cef-host "-DCEF_ROOT=$sdkRoot" -DCMAKE_BUILD_TYPE=Release
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & $cmake.Source --build target/cef-host --config Release --target fpasobrowser-cef-host --parallel 3
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        & (Join-Path $repoDir "scripts\stage-cef-runtime.ps1") -CefSdkRoot $sdkRoot -RuntimeDirectory (Join-Path $repoDir "target\cef-host\bin")
+        & (Join-Path $repoDir "scripts\prepare-cef-sdk.ps1") -CacheDirectory $cefCacheDirectory
+        $sdkRoot = (Get-Content -LiteralPath (Join-Path $cefCacheDirectory "SDK_ROOT") -Raw).Trim()
+        Invoke-FpasobrowserCefBuild -Cmake $cmake -SdkRoot $sdkRoot
+        & (Join-Path $repoDir "scripts\stage-cef-runtime.ps1") -CefSdkRoot $sdkRoot -RuntimeDirectory (Join-Path $cefBuildDirectory "bin")
         & $cargo.Source build --locked --bin fpasobrowser
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally {
+        if ($hadCargoTargetDirectory) {
+            $env:CARGO_TARGET_DIR = $previousCargoTargetDirectory
+        } else {
+            Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+        }
         Pop-Location
     }
 }

@@ -5,8 +5,17 @@ set -euo pipefail
 
 script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 repo_dir="$(CDPATH= cd -- "$script_dir/.." && pwd)"
-binary="${FPASOBROWSER_BINARY:-$repo_dir/target/debug/fpasobrowser}"
-cef_host="${FPASOBROWSER_CEF_HOST:-$repo_dir/target/cef-host/bin/fpasobrowser-cef-host}"
+if [[ -n "${FPASOBROWSER_BUILD_DIR:-}" ]]; then
+    if [[ "$FPASOBROWSER_BUILD_DIR" = /* ]]; then
+        build_root="$FPASOBROWSER_BUILD_DIR"
+    else
+        build_root="$repo_dir/$FPASOBROWSER_BUILD_DIR"
+    fi
+else
+    build_root="$repo_dir/target"
+fi
+binary="${FPASOBROWSER_BINARY:-$build_root/debug/fpasobrowser}"
+cef_host="${FPASOBROWSER_CEF_HOST:-$build_root/cef-host/bin/fpasobrowser-cef-host}"
 if [[ -n "${CARGO:-}" ]]; then
     cargo_command="$CARGO"
 elif command -v cargo >/dev/null 2>&1; then
@@ -51,6 +60,7 @@ run_doctor() {
     else
         printf '%s\n' '  INFO    matching CEF runtime will be downloaded and staged on the first source build.' >&2
     fi
+    doctor_ok "worktree build directory: $build_root"
     if [[ "$doctor_missing" == true ]]; then
         printf '%s\n' 'result: prerequisites are missing; install the listed items and rerun --doctor.' >&2
         return 1
@@ -71,12 +81,29 @@ build_runtime() {
     done
     (
         cd "$repo_dir"
+        # Keep Cargo and CMake products inside this checkout. A global
+        # CARGO_TARGET_DIR otherwise makes linked worktrees silently share
+        # stale Rust and native CEF build products.
+        export CARGO_TARGET_DIR="$build_root"
+        export FPASOBROWSER_CEF_CACHE_DIR="$build_root/cef"
         bash scripts/prepare-cef-sdk.sh
-        cmake -S engine/cef -B target/cef-host \
-            -DCEF_ROOT="$(cat target/cef/SDK_ROOT)" \
-            -DCMAKE_BUILD_TYPE=Release
-        cmake --build target/cef-host --target fpasobrowser-cef-host --parallel 3
-        bash scripts/stage-cef-runtime.sh "$(cat target/cef/SDK_ROOT)" target/cef-host/bin
+        cef_root="$(cat "$build_root/cef/SDK_ROOT")"
+        cef_build_dir="$build_root/cef-host"
+        if ! cmake -S engine/cef -B "$cef_build_dir" \
+            -DCEF_ROOT="$cef_root" \
+            -DCMAKE_BUILD_TYPE=Release || \
+            ! cmake --build "$cef_build_dir" --target fpasobrowser-cef-host --parallel 3; then
+            # A stopped native build can leave timestamp-current empty object
+            # files behind. Retry once from a clean, worktree-local CEF host
+            # directory while retaining the checksum-verified SDK download.
+            echo 'fpasobrowser: CEF host build was not reusable; rebuilding its local worktree cache once...' >&2
+            rm -rf -- "$cef_build_dir"
+            cmake -S engine/cef -B "$cef_build_dir" \
+                -DCEF_ROOT="$cef_root" \
+                -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$cef_build_dir" --target fpasobrowser-cef-host --parallel 3
+        fi
+        bash scripts/stage-cef-runtime.sh "$cef_root" "$cef_build_dir/bin"
         "$cargo_command" build --locked --bin fpasobrowser
     )
 }
@@ -103,7 +130,12 @@ if [[ "$needs_build" == true ]]; then
         echo 'fpasobrowser: refreshing the local Chromium/CEF build...' >&2
         (
             cd "$repo_dir"
+            export CARGO_TARGET_DIR="$build_root"
             "$cargo_command" clean -p fpasobrowser
+            # CMake stores absolute SDK/compiler paths and cannot reliably
+            # recover a partially linked host by itself. The SDK remains in
+            # target/cef; reset only generated host build products.
+            rm -rf -- "$build_root/cef-host"
         )
     else
         echo 'fpasobrowser: building the local Chromium/CEF runtime (first build downloads CEF)...' >&2
