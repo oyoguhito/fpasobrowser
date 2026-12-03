@@ -60,14 +60,14 @@ install_rust() {
 install_linux_prerequisites() {
     if command -v apt-get >/dev/null 2>&1; then
         as_root apt-get update
-        as_root apt-get install -y build-essential cmake clang mold curl bzip2 tar
+        as_root apt-get install -y build-essential cmake clang mold curl bzip2 tar libx11-dev
     elif command -v dnf >/dev/null 2>&1; then
-        as_root dnf install -y gcc-c++ cmake clang mold curl bzip2 tar
+        as_root dnf install -y gcc-c++ cmake clang mold curl bzip2 tar libX11-devel
     elif command -v pacman >/dev/null 2>&1; then
-        as_root pacman -Sy --needed --noconfirm base-devel cmake clang mold curl bzip2 tar
+        as_root pacman -Sy --needed --noconfirm base-devel cmake clang mold curl bzip2 tar libx11
     else
         echo 'fpasobrowser install: supported Linux package managers are apt, dnf, and pacman.' >&2
-        echo 'Install a C++ compiler, cmake, curl, bzip2, tar, and Rust stable, then run ./install.sh --build-only.' >&2
+        echo 'Install a C++ compiler, CMake, an X11 development library, curl, bzip2, tar, and Rust stable, then run ./install.sh --build-only.' >&2
         exit 69
     fi
     install_rust

@@ -52,7 +52,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake curl bzip2 tar
+          sudo apt-get install -y clang cmake curl bzip2 tar libx11-dev
 
       - name: Cache Cargo target and registry
         uses: Swatinem/rust-cache@v2
