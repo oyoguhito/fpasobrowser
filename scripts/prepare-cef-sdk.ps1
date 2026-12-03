@@ -51,7 +51,16 @@ try {
         }
     }
     if (Test-Path -LiteralPath $sdkRoot) {
-        throw "refusing to replace unverified existing CEF SDK: $sdkRoot"
+        # CI cache restoration can retain an extracted SDK directory when a
+        # prior job was interrupted before writing provenance. Never replace
+        # that directory on a developer machine, but on a disposable CI
+        # runner remove it and rebuild it from the checksum-verified archive.
+        if ($env:CI -eq "true") {
+            Write-Host "discarding unverified cached CEF SDK from CI: $sdkRoot"
+            Remove-Item -LiteralPath $sdkRoot -Force -Recurse
+        } else {
+            throw "refusing to replace unverified existing CEF SDK: $sdkRoot"
+        }
     }
     Move-Item -LiteralPath $extractedRoot -Destination $sdkRoot
     Move-Item -LiteralPath $temporaryArchive -Destination (Join-Path $CacheDirectory $archiveName)

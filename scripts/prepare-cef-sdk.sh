@@ -93,6 +93,20 @@ fi
 # is treated as an interrupted/manual installation; leave it untouched so a
 # developer can inspect or remove that exact path deliberately.
 if [[ -e "$sdk_root" ]]; then
+  # `rust-cache` can restore target/ before this script has a chance to run.
+  # If a cancelled CI job left only the extracted SDK directory, preserving it
+  # would make every later disposable runner fail safely at this point. Keep
+  # the protective behavior for developer machines, but discard that known
+  # incomplete cache entry in CI and redownload it with checksum verification.
+  if [[ "${CI:-}" == "true" ]]; then
+    echo "discarding unverified cached CEF SDK from CI: $sdk_root" >&2
+    rm -rf -- "$sdk_root"
+  else
+    echo "refusing to replace unverified existing CEF SDK: $sdk_root" >&2
+    exit 1
+  fi
+fi
+if [[ -e "$sdk_root" ]]; then
   echo "refusing to replace unverified existing CEF SDK: $sdk_root" >&2
   exit 1
 fi
