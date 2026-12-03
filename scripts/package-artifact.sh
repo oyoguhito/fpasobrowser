@@ -58,12 +58,19 @@ archive="$artifact_dir/${archive_name}.tar.gz"
 rm -f -- "$archive"
 tar -C "$(dirname "$staging_root")" -czf "$archive" "$archive_name"
 
+# Do not pipe `tar -t` into grep -q. With pipefail enabled grep exits as soon
+# as it sees the first entry, then tar receives SIGPIPE while listing the
+# multi-gigabyte CEF runtime and makes a valid archive look incomplete. Read
+# the short member list once, then test every required entry against it.
+archive_listing="$(mktemp)"
+trap 'rm -f -- "$archive_listing"' EXIT
+tar -tzf "$archive" > "$archive_listing"
 for entry in \
   "$archive_name/cef/$(basename "$host")" \
   "$archive_name/$runtime_data_entry" \
   "$archive_name/cef/CEF_LICENSE.txt" \
   "$archive_name/cef/CEF_CREDITS.html"; do
-  tar -tzf "$archive" | grep -Fqx "$entry" || {
+  grep -Fqx "$entry" "$archive_listing" || {
     echo "package verification failed: missing $entry" >&2
     exit 1
   }
