@@ -1,0 +1,37 @@
+[package]
+name = "fpasobrowser"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A terminal web viewer that renders Chromium/CEF frames through Kitty, SIXEL, or ANSI truecolor output."
+repository = "https://github.com/oyoguhito/fpasobrowser"
+
+[features]
+default = ["cef-engine"]
+terminal-ui = ["dep:crossterm", "dep:open", "dep:tokio", "dep:url"]
+# Chromium/CEF runs as the supported native sidecar in engine/cef rather than
+# through an unmaintained Rust FFI binding. It intentionally has no Cargo
+# dependency on CEF: the matching runtime is staged beside the executable.
+cef-engine = ["terminal-ui"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = { version = "0.28", optional = true }
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+open = { version = "5", optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"], optional = true }
+url = { version = "2", optional = true }
+
+[[bin]]
+name = "fpasobrowser"
+path = "src/main.rs"
+required-features = ["terminal-ui"]
+
+[profile.dev]
+debug = 1
+
+[profile.release]
+strip = "debuginfo"

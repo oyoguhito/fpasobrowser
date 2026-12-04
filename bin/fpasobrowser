@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Run fpasobrowser from a source checkout. The launcher refreshes both the
+# Rust terminal binary and its matching Chromium/CEF sidecar when inputs change.
+set -euo pipefail
+
+script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+repo_dir="$(CDPATH= cd -- "$script_dir/.." && pwd)"
+if [[ -n "${FPASOBROWSER_BUILD_DIR:-}" ]]; then
+    if [[ "$FPASOBROWSER_BUILD_DIR" = /* ]]; then
+        build_root="$FPASOBROWSER_BUILD_DIR"
+    else
+        build_root="$repo_dir/$FPASOBROWSER_BUILD_DIR"
+    fi
+else
+    build_root="$repo_dir/target"
+fi
+binary="${FPASOBROWSER_BINARY:-$build_root/debug/fpasobrowser}"
+cef_host="${FPASOBROWSER_CEF_HOST:-$build_root/cef-host/bin/fpasobrowser-cef-host}"
+if [[ -n "${CARGO:-}" ]]; then
+    cargo_command="$CARGO"
+elif command -v cargo >/dev/null 2>&1; then
+    cargo_command="cargo"
+elif [[ -x "${HOME:-}/.cargo/bin/cargo" ]]; then
+    cargo_command="${HOME}/.cargo/bin/cargo"
+else
+    cargo_command="cargo"
+fi
+doctor_missing=false
+
+needs_local_build() {
+    [[ ! -x "$binary" || ! -x "$cef_host" ]] && return 0
+    for input in Cargo.toml Cargo.lock build.rs .cargo/config.toml scripts/prepare-cef-sdk.sh scripts/stage-cef-runtime.sh; do
+        [[ "$repo_dir/$input" -nt "$binary" || "$repo_dir/$input" -nt "$cef_host" ]] && return 0
+    done
+    find "$repo_dir/src" "$repo_dir/engine/cef" -type f -newer "$binary" -print -quit | grep -q . && return 0
+    find "$repo_dir/src" "$repo_dir/engine/cef" -type f -newer "$cef_host" -print -quit | grep -q . && return 0
+    return 1
+}
+
+doctor_ok() { printf '  OK      %s\n' "$1" >&2; }
+doctor_missing_item() { printf '  MISSING %s\n' "$1" >&2; doctor_missing=true; }
+
+run_doctor() {
+    printf '%s\n' 'fpasobrowser doctor (Chromium/CEF source checkout)' >&2
+    printf 'platform: %s\n' "$(uname -s)" >&2
+    if command -v "$cargo_command" >/dev/null 2>&1; then
+        doctor_ok "Cargo: $("$cargo_command" --version 2>/dev/null || printf available)"
+    else
+        doctor_missing_item 'Cargo / Rust stable. Install Rust from https://rustup.rs/.'
+    fi
+    for tool in cmake c++ curl tar; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            doctor_ok "$tool: $(command -v "$tool")"
+        else
+            doctor_missing_item "$tool is required to build the Chromium/CEF sidecar."
+        fi
+    done
+    if [[ -x "$cef_host" && -f "$(dirname "$cef_host")/icudtl.dat" ]]; then
+        doctor_ok "staged CEF runtime: $(dirname "$cef_host")"
+    else
+        printf '%s\n' '  INFO    matching CEF runtime will be downloaded and staged on the first source build.' >&2
+    fi
+    doctor_ok "worktree build directory: $build_root"
+    if [[ "$doctor_missing" == true ]]; then
+        printf '%s\n' 'result: prerequisites are missing; install the listed items and rerun --doctor.' >&2
+        return 1
+    fi
+    printf '%s\n' 'result: source-build prerequisites look ready.' >&2
+}
+
+build_runtime() {
+    command -v "$cargo_command" >/dev/null 2>&1 || {
+        echo 'fpasobrowser: Cargo was not found. Install Rust stable, or use a release archive.' >&2
+        exit 127
+    }
+    for tool in cmake c++ curl tar; do
+        command -v "$tool" >/dev/null 2>&1 || {
+            echo "fpasobrowser: $tool is required to build the Chromium/CEF sidecar." >&2
+            exit 127
+        }
+    done
+    (
+        cd "$repo_dir"
+        # Keep Cargo and CMake products inside this checkout. A global
+        # CARGO_TARGET_DIR otherwise makes linked worktrees silently share
+        # stale Rust and native CEF build products.
+        export CARGO_TARGET_DIR="$build_root"
+        export FPASOBROWSER_CEF_CACHE_DIR="$build_root/cef"
+        bash scripts/prepare-cef-sdk.sh
+        cef_root="$(cat "$build_root/cef/SDK_ROOT")"
+        cef_build_dir="$build_root/cef-host"
+        if ! cmake -S engine/cef -B "$cef_build_dir" \
+            -DCEF_ROOT="$cef_root" \
+            -DCMAKE_BUILD_TYPE=Release || \
+            ! cmake --build "$cef_build_dir" --target fpasobrowser-cef-host --parallel 3; then
+            # A stopped native build can leave timestamp-current empty object
+            # files behind. Retry once from a clean, worktree-local CEF host
+            # directory while retaining the checksum-verified SDK download.
+            echo 'fpasobrowser: CEF host build was not reusable; rebuilding its local worktree cache once...' >&2
+            rm -rf -- "$cef_build_dir"
+            cmake -S engine/cef -B "$cef_build_dir" \
+                -DCEF_ROOT="$cef_root" \
+                -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$cef_build_dir" --target fpasobrowser-cef-host --parallel 3
+        fi
+        bash scripts/stage-cef-runtime.sh "$cef_root" "$cef_build_dir/bin"
+        "$cargo_command" build --locked --bin fpasobrowser
+    )
+}
+
+needs_build=false
+if needs_local_build; then needs_build=true; fi
+
+if [[ "${1:-}" == "--doctor" && "$#" -eq 1 ]]; then
+    run_doctor
+    exit $?
+fi
+
+build_only=false
+force_rebuild=false
+if [[ "${1:-}" == "--build" && "$#" -eq 1 ]]; then build_only=true; fi
+if [[ "${1:-}" == "--rebuild" && "$#" -eq 1 ]]; then
+    build_only=true
+    force_rebuild=true
+    needs_build=true
+fi
+
+if [[ "$needs_build" == true ]]; then
+    if [[ "$force_rebuild" == true ]]; then
+        echo 'fpasobrowser: refreshing the local Chromium/CEF build...' >&2
+        (
+            cd "$repo_dir"
+            export CARGO_TARGET_DIR="$build_root"
+            "$cargo_command" clean -p fpasobrowser
+            # CMake stores absolute SDK/compiler paths and cannot reliably
+            # recover a partially linked host by itself. The SDK remains in
+            # target/cef; reset only generated host build products.
+            rm -rf -- "$build_root/cef-host"
+        )
+    else
+        echo 'fpasobrowser: building the local Chromium/CEF runtime (first build downloads CEF)...' >&2
+    fi
+    build_runtime
+fi
+
+if [[ "$build_only" == true ]]; then
+    echo "fpasobrowser: local Chromium/CEF binary is ready: $binary" >&2
+    exit 0
+fi
+
+export FPASOBROWSER_CEF_HOST="$cef_host"
+exec "$binary" "$@"

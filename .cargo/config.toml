@@ -1,0 +1,3 @@
+# Keep source builds responsive on low-memory terminal hosts.
+[build]
+jobs = 3

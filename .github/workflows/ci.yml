@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 3
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: ${{ matrix.rustc_wrapper }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-latest
+            rustc_wrapper: sccache
+          - label: macos-arm64
+            os: macos-latest
+            rustc_wrapper: sccache
+          - label: windows-x64
+            os: windows-latest
+            rustc_wrapper: sccache
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Enable compiler cache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Install Linux CEF build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake curl bzip2 tar libx11-dev xvfb xauth
+
+      - name: Cache Cargo target and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Diagnose Unix source-build prerequisites
+        shell: bash
+        if: runner.os != 'Windows'
+        run: ./bin/fpasobrowser --doctor
+
+      - name: Diagnose Windows source-build prerequisites
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: fpasobrowser.cmd --doctor
+
+      - name: Check source installer
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bash -n bin/fpasobrowser install.sh scripts/package-artifact.sh
+          ./install.sh --help
+
+      - name: Check Windows source installer
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: install.cmd --no-build
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy renderer library and tests
+        run: cargo clippy --no-default-features --lib --tests -- -D warnings
+
+      - name: Test renderer library
+        run: cargo test --locked --no-default-features --lib --tests
+
+      - name: Prepare CEF runtime (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bash scripts/prepare-cef-sdk.sh
+          cmake -S engine/cef -B target/cef-host -DCEF_ROOT="$(cat target/cef/SDK_ROOT)" -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/cef-host --config Release --target fpasobrowser-cef-host --parallel 3
+          bash scripts/stage-cef-runtime.sh "$(cat target/cef/SDK_ROOT)" target/cef-host/bin
+
+      - name: Prepare CEF runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/prepare-cef-sdk.ps1
+          $sdk = (Get-Content target\cef\SDK_ROOT -Raw).Trim()
+          cmake -S engine/cef -B target/cef-host "-DCEF_ROOT=$sdk" -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/cef-host --config Release --target fpasobrowser-cef-host --parallel 3
+          ./scripts/stage-cef-runtime.ps1 -CefSdkRoot $sdk -RuntimeDirectory target\cef-host\bin
+
+      - name: Smoke test CEF host
+        if: runner.os == 'Linux'
+        shell: bash
+        run: xvfb-run --auto-servernum bash scripts/test-cef-host.sh
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Package platform artifact
+        shell: bash
+        run: bash scripts/package-artifact.sh "${{ matrix.label }}"
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: fpasobrowser-${{ matrix.label }}
+          path: artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

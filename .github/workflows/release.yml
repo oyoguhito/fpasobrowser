@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    name: Source artifact
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Verify release tag
+        shell: bash
+        run: |
+          release_tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          package_version="$(awk -F '"' '$1 ~ /^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          test "${release_tag#v}" = "$package_version"
+
+      - name: Create source archive
+        shell: bash
+        run: |
+          release_tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          mkdir -p artifacts
+          git archive --format=tar.gz --prefix="fpasobrowser-${release_tag#v}/" HEAD > "artifacts/fpasobrowser-${release_tag}-source.tar.gz"
+
+      - name: Upload source artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: fpasobrowser-source
+          path: artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 3
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: ${{ matrix.rustc_wrapper }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-latest
+            rustc_wrapper: sccache
+          - label: macos-arm64
+            os: macos-latest
+            rustc_wrapper: sccache
+          - label: windows-x64
+            os: windows-latest
+            rustc_wrapper: sccache
+    steps:
+      - name: Checkout release ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Enable compiler cache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Install Linux CEF build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake curl bzip2 tar libx11-dev
+
+      - name: Cache Cargo target and registry
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+
+      - name: Verify release tag
+        shell: bash
+        run: |
+          release_tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          package_version="$(awk -F '"' '$1 ~ /^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          test "${release_tag#v}" = "$package_version"
+
+      - name: Prepare CEF runtime (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bash scripts/prepare-cef-sdk.sh
+          cmake -S engine/cef -B target/cef-host -DCEF_ROOT="$(cat target/cef/SDK_ROOT)" -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/cef-host --config Release --target fpasobrowser-cef-host --parallel 3
+          bash scripts/stage-cef-runtime.sh "$(cat target/cef/SDK_ROOT)" target/cef-host/bin
+
+      - name: Prepare CEF runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/prepare-cef-sdk.ps1
+          $sdk = (Get-Content target\cef\SDK_ROOT -Raw).Trim()
+          cmake -S engine/cef -B target/cef-host "-DCEF_ROOT=$sdk" -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/cef-host --config Release --target fpasobrowser-cef-host --parallel 3
+          ./scripts/stage-cef-runtime.ps1 -CefSdkRoot $sdk -RuntimeDirectory target\cef-host\bin
+
+      - name: Build release binary
+        run: cargo build --locked --release
+
+      - name: Package platform artifact
+        shell: bash
+        run: bash scripts/package-artifact.sh "${{ matrix.label }}"
+
+      - name: Upload platform artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: fpasobrowser-${{ matrix.label }}
+          path: artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [source, build]
+    steps:
+      - name: Download release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir release-artifacts
+
+      - name: Create or update release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          mapfile -d '' assets < <(find release-artifacts -type f -print0)
+          test "${#assets[@]}" -gt 0
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$release_tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$release_tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --title "$release_tag" --generate-notes --verify-tag
+          fi
