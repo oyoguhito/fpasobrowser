@@ -26,6 +26,7 @@
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_command_line.h"
+#include "include/cef_dom.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_render_handler.h"
@@ -301,6 +302,25 @@ class HostApp final : public CefApp {
   IMPLEMENT_REFCOUNTING(HostApp);
 };
 
+class OffscreenClient;
+
+// Visits the post-click/focus DOM snapshot on Chromium's renderer thread.
+// The snapshot is the only supported way for an OSR CEF host to determine
+// whether the next terminal keystroke belongs to an editable page control.
+class FocusStateVisitor final : public CefDOMVisitor {
+ public:
+  FocusStateVisitor(CefRefPtr<OffscreenClient> client, std::string request_id)
+      : client_(std::move(client)), request_id_(std::move(request_id)) {}
+
+  void Visit(CefRefPtr<CefDOMDocument> document) override;
+
+ private:
+  CefRefPtr<OffscreenClient> client_;
+  std::string request_id_;
+
+  IMPLEMENT_REFCOUNTING(FocusStateVisitor);
+};
+
 class OffscreenClient final : public CefClient,
                               public CefLifeSpanHandler,
                               public CefLoadHandler,
@@ -454,6 +474,66 @@ class OffscreenClient final : public CefClient,
   }
 
  private:
+  friend class FocusStateVisitor;
+
+  // Focus an ordinary page editor for the explicit `i` shortcut. Clicking a
+  // field is handled by the native mouse path, but a direct focus request
+  // needs to work on Google and pages that do not autofocus a search box.
+  void FocusFirstEditable() {
+    if (!browser_) {
+      return;
+    }
+    browser_->GetHost()->SetFocus(true);
+    browser_->GetMainFrame()->ExecuteJavaScript(
+        "(() => { const target = document.querySelector("
+        "'input:not([type=hidden]):not([disabled]), textarea:not([disabled]), "
+        "[contenteditable=true]'); if (target) target.focus({preventScroll: true}); })();",
+        browser_->GetMainFrame()->GetURL(), 0);
+  }
+
+  // Defers the DOM snapshot until Chromium has processed the native input on
+  // its UI queue. A synchronous `ok` here races mouse focus and is what left
+  // the terminal in normal mode after clicking the Google search field.
+  void InspectFocusedNodeAfterInput(const std::string& request_id) {
+    CefRefPtr<OffscreenClient> self(this);
+    CefPostDelayedTask(
+        TID_UI,
+        base::BindOnce(&OffscreenClient::InspectFocusedNode, self, request_id),
+        20);
+  }
+
+  // Takes the renderer-thread DOM snapshot after the short UI-queue delay.
+  void InspectFocusedNode(const std::string& request_id) {
+    if (!browser_) {
+      EmitProtocol(request_id + "\terror\tbrowser is unavailable");
+      return;
+    }
+    auto frame = browser_->GetFocusedFrame();
+    if (!frame) {
+      frame = browser_->GetMainFrame();
+    }
+    if (!frame) {
+      EmitProtocol(request_id + "\terror\tfocused frame is unavailable");
+      return;
+    }
+    frame->VisitDOM(new FocusStateVisitor(this, request_id));
+  }
+
+  void CompleteFocusInspection(const std::string& request_id,
+                               CefRefPtr<CefDOMDocument> document) {
+    const auto node = document ? document->GetFocusedNode() : nullptr;
+    const bool editable = node && node->IsEditable();
+    const std::string tag = node && node->IsElement()
+                                ? node->GetElementTagName().ToString()
+                                : std::string();
+    // The protocol uses simple ASCII state values so Rust can make its input
+    // decision without inspecting page content or URLs.
+    const std::string state = editable ? "editable"
+                              : tag == "select" || tag == "SELECT" ? "select"
+                                                                    : "other";
+    EmitProtocol(request_id + "\tok\t" + state + "\t" + tag);
+  }
+
   void EmitProtocol(const std::string& line) {
     std::cout << line << '\n' << std::flush;
   }
@@ -641,8 +721,8 @@ class OffscreenClient final : public CefClient,
       return;
     }
     if (command == "focus") {
-      browser_->GetHost()->SetFocus(true);
-      EmitProtocol(id + "\tok\t1");
+      FocusFirstEditable();
+      InspectFocusedNodeAfterInput(id);
       return;
     }
     if (command == "blur") {
@@ -683,7 +763,7 @@ class OffscreenClient final : public CefClient,
       host->SendMouseMoveEvent(event, false);
       host->SendMouseClickEvent(event, MBT_LEFT, false, 1);
       host->SendMouseClickEvent(event, MBT_LEFT, true, 1);
-      EmitProtocol(id + "\tok");
+      InspectFocusedNodeAfterInput(id);
       return;
     }
     if (command == "move") {
@@ -753,6 +833,10 @@ class OffscreenClient final : public CefClient,
 
   IMPLEMENT_REFCOUNTING(OffscreenClient);
 };
+
+void FocusStateVisitor::Visit(CefRefPtr<CefDOMDocument> document) {
+  client_->CompleteFocusInspection(request_id_, document);
+}
 
 }  // namespace
 

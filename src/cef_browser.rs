@@ -105,6 +105,26 @@ pub enum CloseTabOutcome {
     KeptLast { active_index: usize },
 }
 
+// Parses the post-focus DOM snapshot emitted by the CEF host. Keep the page
+// classification deliberately small: only editable controls and selects need
+// a different terminal input mode; all other page details remain private.
+fn focus_state(fields: &[String]) -> Result<(bool, bool, Option<String>)> {
+    if fields.get(1).is_none_or(|field| field != "ok") {
+        bail!("unexpected CEF focus response")
+    }
+    let state = fields
+        .get(2)
+        .map(String::as_str)
+        .context("CEF focus response is missing its state")?;
+    let tag = fields.get(3).filter(|tag| !tag.is_empty()).cloned();
+    match state {
+        "editable" => Ok((true, false, tag)),
+        "select" => Ok((false, true, tag)),
+        "other" => Ok((false, false, tag)),
+        _ => bail!("unexpected CEF focus state {state:?}"),
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TabInfo {
     pub active_index: usize,
@@ -451,8 +471,8 @@ impl BrowserClient {
 
     pub async fn focus_first_editable(&self) -> Result<bool> {
         let fields = self.request("focus", None).await?;
-        Ok(fields.get(1).is_some_and(|field| field == "ok")
-            && fields.get(2).is_some_and(|field| field == "1"))
+        let (editable, _, _) = focus_state(&fields)?;
+        Ok(editable)
     }
 
     pub async fn blur_active_element(&self) -> Result<()> {
@@ -476,9 +496,18 @@ impl BrowserClient {
 
     pub async fn click_js(&self, column: u16, row: u16, size: RenderSize) -> Result<ClickOutcome> {
         let (x, y) = self.viewport_point(column, row, size)?;
-        self.request_ok("click", Some(&format!("{x}\t{y}"))).await?;
+        let fields = self.request("click", Some(&format!("{x}\t{y}"))).await?;
+        let (editable, select, active_tag) = focus_state(&fields)?;
         Ok(ClickOutcome {
-            cdp_fallback: true,
+            editable,
+            select,
+            // CEF gives the focused node after its native click dispatch. It
+            // cannot safely report an independent hit-test target from the
+            // browser process, so expose the focused tag for both diagnostics
+            // fields rather than claiming that the old CDP fallback ran.
+            target_tag: active_tag.clone(),
+            active_tag,
+            active_editable: editable,
             ..ClickOutcome::default()
         })
     }
@@ -750,4 +779,44 @@ fn tab_label(url: &str) -> String {
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| String::from("CEF"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::focus_state;
+
+    #[test]
+    fn focus_state_preserves_editable_and_select_modes() {
+        let editable = vec![
+            String::from("7"),
+            String::from("ok"),
+            String::from("editable"),
+            String::from("textarea"),
+        ];
+        assert_eq!(
+            focus_state(&editable).expect("editable focus response"),
+            (true, false, Some(String::from("textarea")))
+        );
+
+        let select = vec![
+            String::from("8"),
+            String::from("ok"),
+            String::from("select"),
+            String::from("select"),
+        ];
+        assert_eq!(
+            focus_state(&select).expect("select focus response"),
+            (false, true, Some(String::from("select")))
+        );
+    }
+
+    #[test]
+    fn focus_state_rejects_unknown_host_protocols() {
+        let unknown = vec![
+            String::from("9"),
+            String::from("ok"),
+            String::from("legacy"),
+        ];
+        assert!(focus_state(&unknown).is_err());
+    }
 }
