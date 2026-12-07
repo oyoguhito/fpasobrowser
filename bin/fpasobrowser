@@ -69,6 +69,14 @@ run_doctor() {
 }
 
 build_runtime() {
+    # CEF's generated wrapper is large. Keep source-checkout builds usable on
+    # ChromeOS and small VMs by defaulting to one compiler job; callers with
+    # spare capacity can explicitly raise this value.
+    local cef_build_jobs="${FPASOBROWSER_CEF_BUILD_JOBS:-1}"
+    [[ "$cef_build_jobs" =~ ^[1-9][0-9]*$ ]] || {
+        echo 'fpasobrowser: FPASOBROWSER_CEF_BUILD_JOBS must be a positive integer.' >&2
+        exit 64
+    }
     command -v "$cargo_command" >/dev/null 2>&1 || {
         echo 'fpasobrowser: Cargo was not found. Install Rust stable, or use a release archive.' >&2
         exit 127
@@ -92,7 +100,7 @@ build_runtime() {
         if ! cmake -S engine/cef -B "$cef_build_dir" \
             -DCEF_ROOT="$cef_root" \
             -DCMAKE_BUILD_TYPE=Release || \
-            ! cmake --build "$cef_build_dir" --target fpasobrowser-cef-host --parallel 3; then
+            ! cmake --build "$cef_build_dir" --target fpasobrowser-cef-host --parallel "$cef_build_jobs"; then
             # A stopped native build can leave timestamp-current empty object
             # files behind. Retry once from a clean, worktree-local CEF host
             # directory while retaining the checksum-verified SDK download.
@@ -101,7 +109,7 @@ build_runtime() {
             cmake -S engine/cef -B "$cef_build_dir" \
                 -DCEF_ROOT="$cef_root" \
                 -DCMAKE_BUILD_TYPE=Release
-            cmake --build "$cef_build_dir" --target fpasobrowser-cef-host --parallel 3
+            cmake --build "$cef_build_dir" --target fpasobrowser-cef-host --parallel "$cef_build_jobs"
         fi
         bash scripts/stage-cef-runtime.sh "$cef_root" "$cef_build_dir/bin"
         "$cargo_command" build --locked --bin fpasobrowser
