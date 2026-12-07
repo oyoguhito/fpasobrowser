@@ -52,7 +52,10 @@ const DIRECT_NAVIGATION_REDRAW_SAMPLES: u8 = 16;
 // ordinary terminal path.  `PresentationFingerprint` suppresses transfers
 // when that sampled frame is unchanged.
 const SIXEL_LOADING_REDRAW_INTERVAL: Duration = Duration::from_millis(850);
-const INPUT_REDRAW_DELAY: Duration = Duration::from_millis(90);
+// CEF receives text on its UI queue and normally paints it on the next turn.
+// Keep a small delay so that turn can run, but do not make users wait a tenth
+// of a second after every key before the Kitty/half-block image is sampled.
+const INPUT_REDRAW_DELAY: Duration = Duration::from_millis(25);
 // The first sidecar screenshot can still contain the platform surface's white
 // clear colour immediately after a navigation.
 // Take a couple of inexpensive follow-up samples at startup: if that first
@@ -1103,7 +1106,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         suppress_initial_input_key_until =
                             Some(Instant::now() + INPUT_MODE_KEY_SUPPRESS_WINDOW);
                         message = String::from(
-                            "input mode: no editable found; Tab/click then type, Esc normal",
+                            "input mode on; type to page, Tab moves focus, Esc browser controls",
                         );
                     }
                     Ok(Err(error)) => {
@@ -1128,7 +1131,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         needs_redraw = true;
                     }
                 }
-                terminal.status(size.rows, &message)?;
+                draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
                 terminal.flush()?;
                 if browser_connected {
                     schedule_input_redraw(&mut pending_redraw_at);
@@ -1573,7 +1576,13 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                     continue;
                 }
                 suppress_initial_input_key_until = None;
-                show_working(&mut terminal, size, "entering text")?;
+                draw_input_activity_status(
+                    &mut terminal,
+                    size,
+                    InputMode::BrowserInput,
+                    "sending key to page",
+                )?;
+                terminal.flush()?;
                 diagnostics.record(format!("POST engine text U+{:04X}", u32::from(c)));
                 let text_result = timeout(
                     Duration::from_millis(1_200),
@@ -1583,7 +1592,11 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                 match text_result {
                     Ok(Ok(())) => {
                         diagnostics.record(format!("RECV engine text U+{:04X} ok", u32::from(c)));
-                        message = format!("typed {c:?}; r redraw, Enter submit, Ctrl+Q quit");
+                        // Do not echo page text in terminal chrome: it can be
+                        // a password or other sensitive value. The durable
+                        // input badge instead confirms that Chromium accepted
+                        // the key while the next frame is being captured.
+                        message = String::from("key accepted; updating page");
                     }
                     Ok(Err(error)) => {
                         diagnostics.record(format!("RECV engine text error: {error}"));
@@ -1649,7 +1662,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         input_mode = InputMode::Normal;
                     }
                 }
-                terminal.status(size.rows, &message)?;
+                draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
                 terminal.flush()?;
                 if browser_connected {
                     schedule_input_redraw(&mut pending_redraw_at);
@@ -2037,6 +2050,8 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             }
                         },
                     }
+                    draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
+                    terminal.flush()?;
                     schedule_redraw_burst(&mut pending_redraw_at, &mut redraw_burst_remaining);
                 }
             }
@@ -2450,10 +2465,7 @@ async fn redraw(
             &truncate_to_columns(&toolbar_text, usize::from(size.columns)),
         )?;
     }
-    terminal.status(
-        size.rows,
-        &truncate_to_columns(&status_message, usize::from(size.columns)),
-    )?;
+    draw_input_activity_status(terminal, size, options.input_mode, &status_message)?;
     if terminal.has_tab_strip() {
         terminal.status(
             tab_strip_row(size),
@@ -2699,6 +2711,29 @@ fn browser_modifier_label(modifiers: BrowserModifiers) -> String {
     }
 }
 
+fn input_activity_status(input_mode: InputMode, status: &str) -> String {
+    match input_mode {
+        InputMode::Normal => status.to_owned(),
+        InputMode::BrowserInput => format!("[INPUT ON] {status} | Esc: browser controls"),
+    }
+}
+
+fn draw_input_activity_status(
+    terminal: &mut Terminal,
+    size: crate::render::RenderSize,
+    input_mode: InputMode,
+    status: &str,
+) -> Result<()> {
+    let status = truncate_to_columns(
+        &input_activity_status(input_mode, status),
+        usize::from(size.columns),
+    );
+    match input_mode {
+        InputMode::Normal => terminal.status(size.rows, &status),
+        InputMode::BrowserInput => terminal.input_status(size.rows, &status),
+    }
+}
+
 fn active_tab_status(tab_info: &TabInfo, state: &PageState) -> String {
     if tab_info.labels.is_empty() {
         return format!("tab unavailable: {}", state.url);
@@ -2932,7 +2967,7 @@ fn draw_help_panel(terminal: &mut Terminal, size: crate::render::RenderSize) -> 
         "Diagnostics: d/D shows build, backend/transport, safe fpasoterm IPC state, and timeline; C copies a redacted issue report",
         "Tabs: click a visible label to switch; click its × to close (the final tab is kept)",
         "Page: click page | wheel scroll | j/k or Up/Down scroll | Tab/Shift+Tab focus | Enter activate | f link hints",
-        "Input: i enters input mode; the page focus ring is used when available, otherwise cyan marks focus; Tab/Shift+Tab moves it; Esc blurs",
+        "Input: i or page click enables [INPUT ON]; the cyan activity row confirms page-key forwarding; Tab/Shift+Tab moves focus; Esc restores browser controls",
         "Status: [working] means Chromium is processing one request; q works in normal mode, Ctrl+Q works in every mode after it completes",
     ];
     let start = size.rows.saturating_sub(lines.len() as u16 + 1);
@@ -2951,11 +2986,11 @@ fn draw_help_panel(terminal: &mut Terminal, size: crate::render::RenderSize) -> 
 mod tests {
     use super::{
         active_tab_status, compose_activity_status, format_hover_status,
-        format_link_hint_activation, frame_debug_summary, loading_indicator, loading_redraw_delay,
-        normalize_primary_mouse_command, open_in_regular_browser, presentation_fingerprint,
-        redact_url_like_segments, schedule_scroll_redraw, should_clear_before_frame,
-        support_report, tab_strip_row, tab_strip_target, tab_strip_text, toolbar_command,
-        toolbar_row, toolbar_text, working_status, OperationTrace, TabStripAction,
+        format_link_hint_activation, frame_debug_summary, input_activity_status, loading_indicator,
+        loading_redraw_delay, normalize_primary_mouse_command, open_in_regular_browser,
+        presentation_fingerprint, redact_url_like_segments, schedule_scroll_redraw,
+        should_clear_before_frame, support_report, tab_strip_row, tab_strip_target, tab_strip_text,
+        toolbar_command, toolbar_row, toolbar_text, working_status, OperationTrace, TabStripAction,
     };
     use crate::browser::{HoverOutcome, LinkHintOutcome, TabInfo};
     use crate::input::{BrowserModifier, BrowserModifiers, Command, InputMode};
@@ -3136,6 +3171,18 @@ mod tests {
         assert!(
             compose_activity_status(active, "help shown; click ? to hide", false, false, 0)
                 .starts_with("help shown;")
+        );
+    }
+
+    #[test]
+    fn browser_input_status_has_a_non_colour_focus_indicator() {
+        assert_eq!(
+            input_activity_status(InputMode::BrowserInput, "key accepted; updating page"),
+            "[INPUT ON] key accepted; updating page | Esc: browser controls"
+        );
+        assert_eq!(
+            input_activity_status(InputMode::Normal, "reloaded"),
+            "reloaded"
         );
     }
 
