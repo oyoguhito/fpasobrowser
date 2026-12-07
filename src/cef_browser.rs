@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::task;
 use url::Url;
@@ -30,6 +30,8 @@ const LOW_RESOURCE_BROWSER_VIEWPORT_HEIGHT: u32 = 360;
 const MIN_BROWSER_ZOOM_PERCENT: u16 = 80;
 const MAX_BROWSER_ZOOM_PERCENT: u16 = 150;
 const PROTOCOL_VERSION: &str = "v1";
+const CEF_SESSION_CACHE_PREFIX: &str = "session-";
+const CEF_SESSION_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub const ENGINE_DISPLAY_NAME: &str = "Chromium/CEF";
 
@@ -75,6 +77,10 @@ impl PageState {
 pub struct ClickOutcome {
     pub editable: bool,
     pub select: bool,
+    /// Chromium accepted a native click and may complete focus after this
+    /// protocol response. The terminal should keep page input ready without
+    /// waiting for an unsafe synchronous DOM query.
+    pub input_pending: bool,
     pub iframe: bool,
     pub suggestion: bool,
     pub cdp_fallback: bool,
@@ -105,10 +111,10 @@ pub enum CloseTabOutcome {
     KeptLast { active_index: usize },
 }
 
-// Parses the post-focus DOM snapshot emitted by the CEF host. Keep the page
-// classification deliberately small: only editable controls and selects need
-// a different terminal input mode; all other page details remain private.
-fn focus_state(fields: &[String]) -> Result<(bool, bool, Option<String>)> {
+// Parses the input-state response emitted by the CEF host. Chromium applies
+// native click focus asynchronously, so `pending` keeps page input ready
+// without asking the renderer for an unsafe synchronous DOM snapshot.
+fn focus_state(fields: &[String]) -> Result<(bool, bool, bool, Option<String>)> {
     if fields.get(1).is_none_or(|field| field != "ok") {
         bail!("unexpected CEF focus response")
     }
@@ -118,9 +124,10 @@ fn focus_state(fields: &[String]) -> Result<(bool, bool, Option<String>)> {
         .context("CEF focus response is missing its state")?;
     let tag = fields.get(3).filter(|tag| !tag.is_empty()).cloned();
     match state {
-        "editable" => Ok((true, false, tag)),
-        "select" => Ok((false, true, tag)),
-        "other" => Ok((false, false, tag)),
+        "editable" => Ok((true, false, false, tag)),
+        "select" => Ok((false, true, false, tag)),
+        "pending" => Ok((false, false, true, tag)),
+        "other" => Ok((false, false, false, tag)),
         _ => bail!("unexpected CEF focus state {state:?}"),
     }
 }
@@ -258,9 +265,7 @@ impl BrowserClient {
         let protocol = task::spawn_blocking(move || {
             let host = locate_cef_host()?;
             let runtime_dir = host.parent().context("locate CEF host runtime directory")?;
-            let cache_path = cef_cache_path()?;
-            fs::create_dir_all(&cache_path)
-                .with_context(|| format!("create CEF cache directory {}", cache_path.display()))?;
+            let cache_path = cef_session_cache_path()?;
             let mut child = Command::new(&host)
                 .current_dir(runtime_dir)
                 .arg("--serve-stdio")
@@ -471,7 +476,7 @@ impl BrowserClient {
 
     pub async fn focus_first_editable(&self) -> Result<bool> {
         let fields = self.request("focus", None).await?;
-        let (editable, _, _) = focus_state(&fields)?;
+        let (editable, _, _, _) = focus_state(&fields)?;
         Ok(editable)
     }
 
@@ -497,10 +502,11 @@ impl BrowserClient {
     pub async fn click_js(&self, column: u16, row: u16, size: RenderSize) -> Result<ClickOutcome> {
         let (x, y) = self.viewport_point(column, row, size)?;
         let fields = self.request("click", Some(&format!("{x}\t{y}"))).await?;
-        let (editable, select, active_tag) = focus_state(&fields)?;
+        let (editable, select, input_pending, active_tag) = focus_state(&fields)?;
         Ok(ClickOutcome {
             editable,
             select,
+            input_pending,
             // CEF gives the focused node after its native click dispatch. It
             // cannot safely report an independent hit-test target from the
             // browser process, so expose the focused tag for both diagnostics
@@ -754,6 +760,77 @@ fn cef_cache_path() -> Result<PathBuf> {
     Ok(env::temp_dir().join("fpasobrowser-cef-cache"))
 }
 
+// Chromium permits only one process per profile directory. A terminal browser
+// can briefly overlap a crashed sidecar and its recovery replacement, so a
+// shared profile turns a recoverable disconnect into Chromium's "Opening in
+// existing browser session" message. Treat the configured CEF cache path as a
+// parent and give every host launch an owned session profile instead.
+fn cef_session_cache_path() -> Result<PathBuf> {
+    let root = cef_cache_path()?;
+    create_cef_session_cache_path(&root)
+}
+
+fn create_cef_session_cache_path(root: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(&root)
+        .with_context(|| format!("create CEF cache root {}", root.display()))?;
+    prune_expired_cef_session_caches(&root);
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("read current time for CEF cache session")?
+        .as_nanos();
+    let process_id = std::process::id();
+    for attempt in 0..64_u8 {
+        let candidate = root.join(format!(
+            "{CEF_SESSION_CACHE_PREFIX}{process_id}-{timestamp}-{attempt}"
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("create isolated CEF cache session {}", candidate.display())
+                });
+            }
+        }
+    }
+    bail!(
+        "could not allocate an isolated CEF cache session in {}",
+        root.display()
+    )
+}
+
+fn prune_expired_cef_session_caches(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir()
+            || !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(CEF_SESSION_CACHE_PREFIX))
+        {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        if modified
+            .elapsed()
+            .is_ok_and(|age| age > CEF_SESSION_CACHE_MAX_AGE)
+        {
+            // Session directories are owned by fpasobrowser. Cleanup is
+            // best-effort only: an active or externally inspected directory
+            // remains usable and a later launch will retry it.
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn drain_stderr(stderr: ChildStderr, debug: bool) {
     std::thread::Builder::new()
         .name("fpasobrowser-cef-stderr".to_owned())
@@ -783,7 +860,11 @@ fn tab_label(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::focus_state;
+    use super::{create_cef_session_cache_path, focus_state};
+    use std::{
+        env, fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     #[test]
     fn focus_state_preserves_editable_and_select_modes() {
@@ -795,7 +876,7 @@ mod tests {
         ];
         assert_eq!(
             focus_state(&editable).expect("editable focus response"),
-            (true, false, Some(String::from("textarea")))
+            (true, false, false, Some(String::from("textarea")))
         );
 
         let select = vec![
@@ -806,17 +887,46 @@ mod tests {
         ];
         assert_eq!(
             focus_state(&select).expect("select focus response"),
-            (false, true, Some(String::from("select")))
+            (false, true, false, Some(String::from("select")))
+        );
+    }
+
+    #[test]
+    fn focus_state_preserves_pending_native_click_mode() {
+        let pending = vec![
+            String::from("9"),
+            String::from("ok"),
+            String::from("pending"),
+            String::new(),
+        ];
+        assert_eq!(
+            focus_state(&pending).expect("pending focus response"),
+            (false, false, true, None)
         );
     }
 
     #[test]
     fn focus_state_rejects_unknown_host_protocols() {
         let unknown = vec![
-            String::from("9"),
+            String::from("10"),
             String::from("ok"),
             String::from("legacy"),
         ];
         assert!(focus_state(&unknown).is_err());
+    }
+
+    #[test]
+    fn cef_sessions_never_share_a_profile_directory() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after Unix epoch")
+            .as_nanos();
+        let root = env::temp_dir().join(format!("fpasobrowser-cef-session-test-{unique}"));
+        let first = create_cef_session_cache_path(&root).expect("first session profile");
+        let second = create_cef_session_cache_path(&root).expect("second session profile");
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), Some(root.as_path()));
+        assert_eq!(second.parent(), Some(root.as_path()));
+        fs::remove_dir_all(root).expect("remove owned CEF session test root");
     }
 }

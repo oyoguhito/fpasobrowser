@@ -1911,10 +1911,11 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         Ok(click_result) => match click_result {
                             Ok(outcome) => {
                                 diagnostics.record(format!(
-                                    "RECV engine click ok target={:?} active={:?} editable={} suggestion={} iframe={}",
+                                    "RECV engine click ok target={:?} active={:?} editable={} pending={} suggestion={} iframe={}",
                                     outcome.target_tag,
                                     outcome.active_tag,
                                     outcome.editable,
+                                    outcome.input_pending,
                                     outcome.suggestion,
                                     outcome.iframe,
                                 ));
@@ -1956,6 +1957,16 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                                     input_mode = InputMode::BrowserInput;
                                     message = format!(
                                         "clicked select field {column},{row}; Up/Down choose, Tab moves focus, Esc normal{focus_detail}{popup_detail}"
+                                    );
+                                } else if outcome.input_pending {
+                                    // CEF processes native mouse focus on its
+                                    // renderer queue. Keeping the terminal in
+                                    // input mode lets the next keystroke reach
+                                    // a clicked text control without blocking
+                                    // on an unsafe synchronous DOM query.
+                                    input_mode = InputMode::BrowserInput;
+                                    message = format!(
+                                        "clicked page {column},{row}; page input ready, type or press Esc for browser controls{focus_detail}{popup_detail}"
                                     );
                                 } else if outcome.suggestion {
                                     // ARIA search options normally leave the

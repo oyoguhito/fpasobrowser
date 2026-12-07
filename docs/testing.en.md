@@ -56,3 +56,13 @@ inspect that exact directory and confirm that no `fpasobrowser`, `tar`, or
 If there is no active extraction process and a retry does not print
 `reusing verified interrupted CEF archive`, keep the terminal output and run
 `bin/fpasobrowser --doctor`; include both in a bug report.
+
+## Recovering a disconnected embedded browser
+
+When the recovery view reports `browser disconnected`, press `r` once. Current
+builds launch the replacement host with a private profile under the CEF cache
+root, so it cannot conflict with a sidecar that is still shutting down. If the
+diagnostic view instead reports `unexpected CEF host readiness response:
+"Opening in existing browser session."`, rebuild from this revision before
+retrying; that message identifies an older shared-profile launcher. Do not
+delete a cache directory while a `fpasobrowser-cef-host` process is running.

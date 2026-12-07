@@ -26,7 +26,6 @@
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_command_line.h"
-#include "include/cef_dom.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_render_handler.h"
@@ -37,6 +36,7 @@
 
 #include <cctype>
 #include <charconv>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -302,25 +302,6 @@ class HostApp final : public CefApp {
   IMPLEMENT_REFCOUNTING(HostApp);
 };
 
-class OffscreenClient;
-
-// Visits the post-click/focus DOM snapshot on Chromium's renderer thread.
-// The snapshot is the only supported way for an OSR CEF host to determine
-// whether the next terminal keystroke belongs to an editable page control.
-class FocusStateVisitor final : public CefDOMVisitor {
- public:
-  FocusStateVisitor(CefRefPtr<OffscreenClient> client, std::string request_id)
-      : client_(std::move(client)), request_id_(std::move(request_id)) {}
-
-  void Visit(CefRefPtr<CefDOMDocument> document) override;
-
- private:
-  CefRefPtr<OffscreenClient> client_;
-  std::string request_id_;
-
-  IMPLEMENT_REFCOUNTING(FocusStateVisitor);
-};
-
 class OffscreenClient final : public CefClient,
                               public CefLifeSpanHandler,
                               public CefLoadHandler,
@@ -474,8 +455,6 @@ class OffscreenClient final : public CefClient,
   }
 
  private:
-  friend class FocusStateVisitor;
-
   // Focus an ordinary page editor for the explicit `i` shortcut. Clicking a
   // field is handled by the native mouse path, but a direct focus request
   // needs to work on Google and pages that do not autofocus a search box.
@@ -489,49 +468,6 @@ class OffscreenClient final : public CefClient,
         "'input:not([type=hidden]):not([disabled]), textarea:not([disabled]), "
         "[contenteditable=true]'); if (target) target.focus({preventScroll: true}); })();",
         browser_->GetMainFrame()->GetURL(), 0);
-  }
-
-  // Defers the DOM snapshot until Chromium has processed the native input on
-  // its UI queue. A synchronous `ok` here races mouse focus and is what left
-  // the terminal in normal mode after clicking the Google search field.
-  void InspectFocusedNodeAfterInput(const std::string& request_id) {
-    CefRefPtr<OffscreenClient> self(this);
-    CefPostDelayedTask(
-        TID_UI,
-        base::BindOnce(&OffscreenClient::InspectFocusedNode, self, request_id),
-        20);
-  }
-
-  // Takes the renderer-thread DOM snapshot after the short UI-queue delay.
-  void InspectFocusedNode(const std::string& request_id) {
-    if (!browser_) {
-      EmitProtocol(request_id + "\terror\tbrowser is unavailable");
-      return;
-    }
-    auto frame = browser_->GetFocusedFrame();
-    if (!frame) {
-      frame = browser_->GetMainFrame();
-    }
-    if (!frame) {
-      EmitProtocol(request_id + "\terror\tfocused frame is unavailable");
-      return;
-    }
-    frame->VisitDOM(new FocusStateVisitor(this, request_id));
-  }
-
-  void CompleteFocusInspection(const std::string& request_id,
-                               CefRefPtr<CefDOMDocument> document) {
-    const auto node = document ? document->GetFocusedNode() : nullptr;
-    const bool editable = node && node->IsEditable();
-    const std::string tag = node && node->IsElement()
-                                ? node->GetElementTagName().ToString()
-                                : std::string();
-    // The protocol uses simple ASCII state values so Rust can make its input
-    // decision without inspecting page content or URLs.
-    const std::string state = editable ? "editable"
-                              : tag == "select" || tag == "SELECT" ? "select"
-                                                                    : "other";
-    EmitProtocol(request_id + "\tok\t" + state + "\t" + tag);
   }
 
   void EmitProtocol(const std::string& line) {
@@ -722,7 +658,11 @@ class OffscreenClient final : public CefClient,
     }
     if (command == "focus") {
       FocusFirstEditable();
-      InspectFocusedNodeAfterInput(id);
+      // CEF schedules DOM focus in the renderer. Do not wait for that work:
+      // waiting here made the terminal timeout and mark a healthy browser as
+      // disconnected while a page was loading. Rust enters input mode for an
+      // explicit `i` request regardless of this conservative state.
+      EmitProtocol(id + "\tok\tother\t");
       return;
     }
     if (command == "blur") {
@@ -763,7 +703,10 @@ class OffscreenClient final : public CefClient,
       host->SendMouseMoveEvent(event, false);
       host->SendMouseClickEvent(event, MBT_LEFT, false, 1);
       host->SendMouseClickEvent(event, MBT_LEFT, true, 1);
-      InspectFocusedNodeAfterInput(id);
+      // Native click focus is handled asynchronously by Chromium. Report a
+      // pending input target immediately rather than inspecting the DOM or
+      // blocking the request/response stream during page navigation.
+      EmitProtocol(id + "\tok\tpending\t");
       return;
     }
     if (command == "move") {
@@ -834,13 +777,35 @@ class OffscreenClient final : public CefClient,
   IMPLEMENT_REFCOUNTING(OffscreenClient);
 };
 
-void FocusStateVisitor::Visit(CefRefPtr<CefDOMDocument> document) {
-  client_->CompleteFocusInspection(request_id_, document);
+bool IsCefSubprocess(int argc, char* argv[]) {
+  for (int index = 1; index < argc; ++index) {
+    const std::string_view argument(argv[index]);
+    if (argument == "--type" || argument.rfind("--type=", 0) == 0U) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void SilenceCefSubprocessStdout() {
+  // The parent host's stdout is a strict request/response protocol. Chromium
+  // re-executes this same binary for renderer, GPU and utility processes, and
+  // those processes inherit its file descriptors. Route their incidental
+  // startup text away from the protocol (notably profile-lock notices).
+#if defined(_WIN32)
+  const auto result = std::freopen("NUL", "w", stdout);
+#else
+  const auto result = std::freopen("/dev/null", "w", stdout);
+#endif
+  (void)result;
 }
 
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  if (IsCefSubprocess(argc, argv)) {
+    SilenceCefSubprocessStdout();
+  }
 #if defined(_WIN32)
   CefMainArgs main_args(::GetModuleHandle(nullptr));
 #else

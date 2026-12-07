@@ -49,3 +49,11 @@ completeなtemporary archiveをverifyして再利用するため、再download�
 
 activeなextract processがないのにretryで`reusing verified interrupted CEF archive`が表示されない場合は、
 terminal outputを保持し、`bin/fpasobrowser --doctor`の結果と合わせてbug reportへ添付してください。
+
+## 切断されたembedded browserの復旧
+
+recovery viewに`browser disconnected`と表示された場合は、`r`を1回押してください。現在のbuildでは、
+replacement hostごとにCEF cache root配下のprivate profileを使用するため、終了途中のsidecarと競合しません。
+diagnostic viewに`unexpected CEF host readiness response: "Opening in existing browser session."`と表示される場合は、
+shared profileを使用していた古いlauncherのため、このrevisionへrebuildしてからretryしてください。
+`fpasobrowser-cef-host` processが動いている間はcache directoryを削除しないでください。
