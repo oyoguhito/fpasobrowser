@@ -492,9 +492,7 @@ impl BrowserClient {
         if key.contains('\t') {
             bail!("CEF protocol key cannot contain a tab")
         }
-        let modifier_bits = (u8::from(modifiers.control) << 1)
-            | (u8::from(modifiers.alt) << 2)
-            | (u8::from(modifiers.meta) << 3);
+        let modifier_bits = cef_modifier_bits(modifiers);
         self.request_ok("key", Some(&format!("{key}\t{modifier_bits}")))
             .await
     }
@@ -643,6 +641,13 @@ impl BrowserClient {
             .clamp(0.0, viewport.height.saturating_sub(1) as f32) as u32;
         Ok((x, y))
     }
+}
+
+fn cef_modifier_bits(modifiers: BrowserModifiers) -> u8 {
+    u8::from(modifiers.shift)
+        | (u8::from(modifiers.control) << 1)
+        | (u8::from(modifiers.alt) << 2)
+        | (u8::from(modifiers.meta) << 3)
 }
 
 fn wait_for_first_frame(protocol: &mut CefProtocol) -> Result<()> {
@@ -860,7 +865,8 @@ fn tab_label(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_cef_session_cache_path, focus_state};
+    use super::{cef_modifier_bits, create_cef_session_cache_path, focus_state};
+    use crate::input::BrowserModifiers;
     use std::{
         env, fs,
         time::{SystemTime, UNIX_EPOCH},
@@ -913,6 +919,17 @@ mod tests {
             String::from("legacy"),
         ];
         assert!(focus_state(&unknown).is_err());
+    }
+
+    #[test]
+    fn cef_protocol_preserves_shift_for_reverse_tab_navigation() {
+        assert_eq!(
+            cef_modifier_bits(BrowserModifiers {
+                shift: true,
+                ..BrowserModifiers::default()
+            }),
+            1
+        );
     }
 
     #[test]

@@ -1457,8 +1457,14 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                     }
                 }
             }
-            Command::BrowserKey(key) => {
-                let modifiers = std::mem::take(&mut armed_modifiers);
+            command @ (Command::BrowserKey(_) | Command::BrowserShiftTab) => {
+                let (key, shift_tab) = match command {
+                    Command::BrowserKey(key) => (key, false),
+                    Command::BrowserShiftTab => ("Tab", true),
+                    _ => unreachable!("only browser keys reach this branch"),
+                };
+                let mut modifiers = std::mem::take(&mut armed_modifiers);
+                modifiers.shift = shift_tab;
                 let modifier_label = browser_modifier_label(modifiers);
                 show_working(&mut terminal, size, &format!("sending key {key}"))?;
                 diagnostics.record(format!("POST engine key {modifier_label}{key}"));
@@ -1476,8 +1482,19 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                     Ok(Ok(())) => {
                         diagnostics.record(format!("RECV engine key {modifier_label}{key} ok"));
                         suppress_initial_input_key_until = None;
-                        message = format!("sent key {modifier_label}{key}");
-                        terminal.status(size.rows, &message)?;
+                        message = if key == "Tab" {
+                            let direction = if modifiers.shift {
+                                "backward"
+                            } else {
+                                "forward"
+                            };
+                            format!(
+                                "page focus moved {direction}; cyan outline marks the target ({modifier_label}Tab)"
+                            )
+                        } else {
+                            format!("sent key {modifier_label}{key}")
+                        };
+                        draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
                         terminal.flush()?;
                         if key == "Enter" {
                             // An Enter may navigate immediately. Do not let
@@ -2735,6 +2752,9 @@ fn toolbar_text(
 
 fn browser_modifier_label(modifiers: BrowserModifiers) -> String {
     let mut labels = Vec::new();
+    if modifiers.shift {
+        labels.push("Shift");
+    }
     if modifiers.control {
         labels.push("Ctrl");
     }
@@ -3006,8 +3026,8 @@ fn draw_help_panel(terminal: &mut Terminal, size: crate::render::RenderSize) -> 
         "Tabs: {/}/Ctrl+Tab switch | v/V open browser for verification | f numbered link hints",
         "Diagnostics: d/D shows build, backend/transport, safe fpasoterm IPC state, and timeline; C copies a redacted issue report",
         "Tabs: click a visible label to switch; click its × to close (the final tab is kept)",
-        "Page: click page | wheel scroll | j/k or Up/Down scroll | Tab/Shift+Tab focus | Enter activate | f link hints",
-        "Input: i or page click enables [INPUT ON]; the cyan activity row confirms page-key forwarding; Tab/Shift+Tab moves focus; Esc restores browser controls",
+        "Page: click page | wheel scroll | j/k or Up/Down scroll | Tab/Shift+Tab focus (cyan outline) | Enter activate | f link hints",
+        "Input: i or page click enables [INPUT ON]; the cyan activity row confirms page-key forwarding; Tab/Shift+Tab moves focus and marks it; Esc restores browser controls",
         "Status: [working] means Chromium is processing one request; q works in normal mode, Ctrl+Q works in every mode after it completes",
     ];
     let start = size.rows.saturating_sub(lines.len() as u16 + 1);
@@ -3345,6 +3365,7 @@ mod tests {
     #[test]
     fn toolbar_marks_armed_modifiers_and_maps_their_buttons() {
         let modifiers = BrowserModifiers {
+            shift: false,
             control: true,
             alt: false,
             meta: true,

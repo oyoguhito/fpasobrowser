@@ -387,6 +387,7 @@ class OffscreenClient final : public CefClient,
     if (frame->IsMain()) {
       std::cerr << "fpasobrowser-cef-host: main frame load ended status="
                 << http_status_code << '\n';
+      InstallFocusIndicator(frame);
     }
   }
 
@@ -455,6 +456,30 @@ class OffscreenClient final : public CefClient,
   }
 
  private:
+  // Many sites either suppress the browser focus outline or render it too
+  // subtly to survive a terminal image transport. Inject a page-local style
+  // after every top-level load so Tab and Shift+Tab have an unambiguous,
+  // high-contrast visual target. This only changes presentation: it neither
+  // queries the DOM nor returns page content through the sidecar protocol.
+  static void InstallFocusIndicator(CefRefPtr<CefFrame> frame) {
+    if (!frame) {
+      return;
+    }
+    frame->ExecuteJavaScript(
+        R"JS((() => {
+          const id = 'fpasobrowser-visible-focus-indicator';
+          if (document.getElementById(id)) return;
+          const style = document.createElement('style');
+          style.id = id;
+          style.textContent =
+            '*:focus { outline: 3px solid #00d9ff !important; '
+            + 'outline-offset: 3px !important; '
+            + 'box-shadow: 0 0 0 2px #001820, 0 0 0 5px #00d9ff !important; }';
+          (document.head || document.documentElement).appendChild(style);
+        })();)JS",
+        frame->GetURL(), 0);
+  }
+
   // Focus an ordinary page editor for the explicit `i` shortcut. Clicking a
   // field is handled by the native mouse path, but a direct focus request
   // needs to work on Google and pages that do not autofocus a search box.
@@ -547,6 +572,11 @@ class OffscreenClient final : public CefClient,
     if (!key_code || !browser_) {
       return;
     }
+    // A terminal can deliver Tab without a preceding mouse click. Explicitly
+    // give the off-screen WebContents keyboard focus before forwarding the
+    // key so Chromium updates its normal focus order and paints the injected
+    // visible-focus marker.
+    browser_->GetHost()->SetFocus(true);
     CefKeyEvent event = {};
     event.type = KEYEVENT_RAWKEYDOWN;
     event.windows_key_code = *key_code;
