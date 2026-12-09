@@ -29,8 +29,15 @@ doctor_missing=false
 
 needs_local_build() {
     [[ ! -x "$binary" || ! -x "$cef_host" ]] && return 0
-    for input in Cargo.toml Cargo.lock build.rs .cargo/config.toml scripts/prepare-cef-sdk.sh scripts/stage-cef-runtime.sh; do
-        [[ "$repo_dir/$input" -nt "$binary" || "$repo_dir/$input" -nt "$cef_host" ]] && return 0
+    # Rust inputs rebuild the terminal binary. They do not change the native
+    # CEF host, so comparing them to the host would make every later launch
+    # rerun CMake/staging even after a successful Rust-only build.
+    for input in Cargo.toml Cargo.lock build.rs .cargo/config.toml; do
+        [[ "$repo_dir/$input" -nt "$binary" ]] && return 0
+    done
+    # The SDK preparation and staging scripts affect the host runtime layout.
+    for input in scripts/prepare-cef-sdk.sh scripts/stage-cef-runtime.sh; do
+        [[ "$repo_dir/$input" -nt "$cef_host" ]] && return 0
     done
     # build.rs puts the checked-out commit and dirty state in --version. In a
     # linked worktree HEAD itself can remain a symbolic ref across commits, so
@@ -44,8 +51,8 @@ needs_local_build() {
         fi
         [[ -n "$metadata_path" && -e "$metadata_path" && "$metadata_path" -nt "$binary" ]] && return 0
     done
-    find "$repo_dir/src" "$repo_dir/engine/cef" -type f -newer "$binary" -print -quit | grep -q . && return 0
-    find "$repo_dir/src" "$repo_dir/engine/cef" -type f -newer "$cef_host" -print -quit | grep -q . && return 0
+    find "$repo_dir/src" -type f -newer "$binary" -print -quit | grep -q . && return 0
+    find "$repo_dir/engine/cef" -type f -newer "$cef_host" -print -quit | grep -q . && return 0
     return 1
 }
 
