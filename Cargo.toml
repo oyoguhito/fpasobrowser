@@ -1,6 +1,6 @@
 [package]
 name = "fpasobrowser"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "A terminal web viewer that renders Chromium/CEF frames through Kitty, SIXEL, or ANSI truecolor output."
