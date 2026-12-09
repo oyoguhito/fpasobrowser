@@ -32,6 +32,18 @@ needs_local_build() {
     for input in Cargo.toml Cargo.lock build.rs .cargo/config.toml scripts/prepare-cef-sdk.sh scripts/stage-cef-runtime.sh; do
         [[ "$repo_dir/$input" -nt "$binary" || "$repo_dir/$input" -nt "$cef_host" ]] && return 0
     done
+    # build.rs puts the checked-out commit and dirty state in --version. In a
+    # linked worktree HEAD itself can remain a symbolic ref across commits, so
+    # use Git's resolved metadata paths (especially its per-worktree index)
+    # rather than the `.git` file. Without this check a just-committed source
+    # build could keep reporting the previous commit until --rebuild was used.
+    for metadata in HEAD index; do
+        metadata_path="$(git -C "$repo_dir" rev-parse --git-path "$metadata" 2>/dev/null || true)"
+        if [[ -n "$metadata_path" && "$metadata_path" != /* ]]; then
+            metadata_path="$repo_dir/$metadata_path"
+        fi
+        [[ -n "$metadata_path" && -e "$metadata_path" && "$metadata_path" -nt "$binary" ]] && return 0
+    done
     find "$repo_dir/src" "$repo_dir/engine/cef" -type f -newer "$binary" -print -quit | grep -q . && return 0
     find "$repo_dir/src" "$repo_dir/engine/cef" -type f -newer "$cef_host" -print -quit | grep -q . && return 0
     return 1
