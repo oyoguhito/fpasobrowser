@@ -18,6 +18,9 @@ pub enum BrowserModifier {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BrowserModifiers {
+    /// Shift is carried for physical Shift+Tab. It is not exposed as an armed
+    /// toolbar modifier because it is only meaningful as part of a key event.
+    pub shift: bool,
     pub control: bool,
     pub alt: bool,
     pub meta: bool,
@@ -26,7 +29,7 @@ pub struct BrowserModifiers {
 impl BrowserModifiers {
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        !self.control && !self.alt && !self.meta
+        !self.shift && !self.control && !self.alt && !self.meta
     }
 
     pub fn toggle(&mut self, modifier: BrowserModifier) {
@@ -67,6 +70,10 @@ pub enum Command {
     ZoomOut,
     ZoomReset,
     BrowserKey(&'static str),
+    /// Shift+Tab is represented as the Tab key plus its Shift modifier at the
+    /// CEF protocol boundary. It must not be sent as the non-standard key
+    /// name `Shift+Tab`.
+    BrowserShiftTab,
     BrowserText(char),
     Click {
         column: u16,
@@ -166,6 +173,14 @@ fn key_command(key: KeyEvent, mode: InputMode) -> Result<Command> {
         let command = match key.code {
             KeyCode::Left => Command::Back,
             KeyCode::Right => Command::Forward,
+            // fpasoterm's graphics controls send these as the conventional
+            // terminal Alt key chords (`ESC -`, `ESC =`, and `ESC 0`).
+            // terminal-browser accepts the same chords, so recognize them
+            // here as well instead of treating them as an inert Escape plus
+            // printable character sequence.
+            KeyCode::Char('-') => Command::ZoomOut,
+            KeyCode::Char('=') | KeyCode::Char('+') => Command::ZoomIn,
+            KeyCode::Char('0') => Command::ZoomReset,
             _ => Command::None,
         };
         return Ok(command);
@@ -178,7 +193,7 @@ fn key_command(key: KeyEvent, mode: InputMode) -> Result<Command> {
             KeyCode::Enter => Command::BrowserKey("Enter"),
             KeyCode::Backspace => Command::BrowserKey("Backspace"),
             KeyCode::Tab => Command::BrowserKey("Tab"),
-            KeyCode::BackTab => Command::BrowserKey("Shift+Tab"),
+            KeyCode::BackTab => Command::BrowserShiftTab,
             KeyCode::Delete => Command::BrowserKey("Delete"),
             KeyCode::Left => Command::BrowserKey("ArrowLeft"),
             KeyCode::Right => Command::BrowserKey("ArrowRight"),
@@ -220,7 +235,7 @@ fn key_command(key: KeyEvent, mode: InputMode) -> Result<Command> {
         KeyCode::Enter => Command::BrowserKey("Enter"),
         KeyCode::Backspace => Command::BrowserKey("Backspace"),
         KeyCode::Tab => Command::BrowserKey("Tab"),
-        KeyCode::BackTab => Command::BrowserKey("Shift+Tab"),
+        KeyCode::BackTab => Command::BrowserShiftTab,
         KeyCode::Delete => Command::BrowserKey("Delete"),
         KeyCode::Left => Command::BrowserKey("ArrowLeft"),
         KeyCode::Right => Command::BrowserKey("ArrowRight"),
@@ -276,10 +291,41 @@ mod tests {
     }
 
     #[test]
+    fn alt_zoom_chords_match_fpasoterm_graphics_controls() {
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::ALT,
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+
+        assert_eq!(
+            key_command(key(KeyCode::Char('-')), InputMode::Normal).expect("read key"),
+            Command::ZoomOut
+        );
+        assert_eq!(
+            key_command(key(KeyCode::Char('=')), InputMode::Normal).expect("read key"),
+            Command::ZoomIn
+        );
+        assert_eq!(
+            key_command(key(KeyCode::Char('0')), InputMode::Normal).expect("read key"),
+            Command::ZoomReset
+        );
+    }
+
+    #[test]
     fn normal_mode_keeps_tab_navigation_available() {
         assert_eq!(
             key_command(key(KeyCode::BackTab), InputMode::Normal).expect("read key"),
-            Command::BrowserKey("Shift+Tab")
+            Command::BrowserShiftTab
+        );
+    }
+
+    #[test]
+    fn browser_input_mode_keeps_shift_tab_as_a_modifier() {
+        assert_eq!(
+            key_command(key(KeyCode::BackTab), InputMode::BrowserInput).expect("read key"),
+            Command::BrowserShiftTab
         );
     }
 

@@ -36,6 +36,7 @@
 
 #include <cctype>
 #include <charconv>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -295,6 +296,15 @@ class HostApp final : public CefApp {
     // DRM/OpenGL device, such as RDP, containers and terminal multiplexers.
     command_line->AppendSwitchWithValue("use-gl", "angle");
     command_line->AppendSwitchWithValue("use-angle", "swiftshader");
+#if defined(__linux__)
+    // Chromium/CEF helper processes can otherwise abort with
+    // "stack smashing detected" after Chromium changes the stack canary in a
+    // forked process. This is the documented CEF Linux workaround for that
+    // helper-process lifecycle bug (CEF issue #3912). It leaves ordinary
+    // compiler stack protection enabled; it only prevents the incompatible
+    // per-fork canary reset in this embedded-process setup.
+    command_line->AppendSwitchWithValue("change-stack-guard-on-fork", "disable");
+#endif
   }
 
  private:
@@ -386,6 +396,7 @@ class OffscreenClient final : public CefClient,
     if (frame->IsMain()) {
       std::cerr << "fpasobrowser-cef-host: main frame load ended status="
                 << http_status_code << '\n';
+      InstallFocusIndicator(frame);
     }
   }
 
@@ -454,6 +465,45 @@ class OffscreenClient final : public CefClient,
   }
 
  private:
+  // Many sites either suppress the browser focus outline or render it too
+  // subtly to survive a terminal image transport. Inject a page-local style
+  // after every top-level load so Tab and Shift+Tab have an unambiguous,
+  // high-contrast visual target. This only changes presentation: it neither
+  // queries the DOM nor returns page content through the sidecar protocol.
+  static void InstallFocusIndicator(CefRefPtr<CefFrame> frame) {
+    if (!frame) {
+      return;
+    }
+    frame->ExecuteJavaScript(
+        R"JS((() => {
+          const id = 'fpasobrowser-visible-focus-indicator';
+          if (document.getElementById(id)) return;
+          const style = document.createElement('style');
+          style.id = id;
+          style.textContent =
+            '*:focus { outline: 3px solid #00d9ff !important; '
+            + 'outline-offset: 3px !important; '
+            + 'box-shadow: 0 0 0 2px #001820, 0 0 0 5px #00d9ff !important; }';
+          (document.head || document.documentElement).appendChild(style);
+        })();)JS",
+        frame->GetURL(), 0);
+  }
+
+  // Focus an ordinary page editor for the explicit `i` shortcut. Clicking a
+  // field is handled by the native mouse path, but a direct focus request
+  // needs to work on Google and pages that do not autofocus a search box.
+  void FocusFirstEditable() {
+    if (!browser_) {
+      return;
+    }
+    browser_->GetHost()->SetFocus(true);
+    browser_->GetMainFrame()->ExecuteJavaScript(
+        "(() => { const target = document.querySelector("
+        "'input:not([type=hidden]):not([disabled]), textarea:not([disabled]), "
+        "[contenteditable=true]'); if (target) target.focus({preventScroll: true}); })();",
+        browser_->GetMainFrame()->GetURL(), 0);
+  }
+
   void EmitProtocol(const std::string& line) {
     std::cout << line << '\n' << std::flush;
   }
@@ -531,6 +581,11 @@ class OffscreenClient final : public CefClient,
     if (!key_code || !browser_) {
       return;
     }
+    // A terminal can deliver Tab without a preceding mouse click. Explicitly
+    // give the off-screen WebContents keyboard focus before forwarding the
+    // key so Chromium updates its normal focus order and paints the injected
+    // visible-focus marker.
+    browser_->GetHost()->SetFocus(true);
     CefKeyEvent event = {};
     event.type = KEYEVENT_RAWKEYDOWN;
     event.windows_key_code = *key_code;
@@ -546,6 +601,12 @@ class OffscreenClient final : public CefClient,
     if (!code_points || !browser_) {
       return false;
     }
+    // Text can be sent immediately after terminal focus mode is enabled,
+    // without a preceding native mouse click. Keep the OSR WebContents
+    // focused just as SendNamedKey does, then request a compositor pass after
+    // queuing the character events. This makes the next screenshot reflect
+    // text input instead of waiting for a subsequent click or hover event.
+    browser_->GetHost()->SetFocus(true);
     for (const auto code_point : *code_points) {
       const auto send_unit = [this](char16_t unit) {
         CefKeyEvent event = {};
@@ -564,6 +625,7 @@ class OffscreenClient final : public CefClient,
         send_unit(static_cast<char16_t>(0xdc00U + (supplementary & 0x3ffU)));
       }
     }
+    browser_->GetHost()->Invalidate(PET_VIEW);
     return true;
   }
 
@@ -641,8 +703,12 @@ class OffscreenClient final : public CefClient,
       return;
     }
     if (command == "focus") {
-      browser_->GetHost()->SetFocus(true);
-      EmitProtocol(id + "\tok\t1");
+      FocusFirstEditable();
+      // CEF schedules DOM focus in the renderer. Do not wait for that work:
+      // waiting here made the terminal timeout and mark a healthy browser as
+      // disconnected while a page was loading. Rust enters input mode for an
+      // explicit `i` request regardless of this conservative state.
+      EmitProtocol(id + "\tok\tother\t");
       return;
     }
     if (command == "blur") {
@@ -683,7 +749,10 @@ class OffscreenClient final : public CefClient,
       host->SendMouseMoveEvent(event, false);
       host->SendMouseClickEvent(event, MBT_LEFT, false, 1);
       host->SendMouseClickEvent(event, MBT_LEFT, true, 1);
-      EmitProtocol(id + "\tok");
+      // Native click focus is handled asynchronously by Chromium. Report a
+      // pending input target immediately rather than inspecting the DOM or
+      // blocking the request/response stream during page navigation.
+      EmitProtocol(id + "\tok\tpending\t");
       return;
     }
     if (command == "move") {
@@ -754,9 +823,35 @@ class OffscreenClient final : public CefClient,
   IMPLEMENT_REFCOUNTING(OffscreenClient);
 };
 
+bool IsCefSubprocess(int argc, char* argv[]) {
+  for (int index = 1; index < argc; ++index) {
+    const std::string_view argument(argv[index]);
+    if (argument == "--type" || argument.rfind("--type=", 0) == 0U) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void SilenceCefSubprocessStdout() {
+  // The parent host's stdout is a strict request/response protocol. Chromium
+  // re-executes this same binary for renderer, GPU and utility processes, and
+  // those processes inherit its file descriptors. Route their incidental
+  // startup text away from the protocol (notably profile-lock notices).
+#if defined(_WIN32)
+  const auto result = std::freopen("NUL", "w", stdout);
+#else
+  const auto result = std::freopen("/dev/null", "w", stdout);
+#endif
+  (void)result;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  if (IsCefSubprocess(argc, argv)) {
+    SilenceCefSubprocessStdout();
+  }
 #if defined(_WIN32)
   CefMainArgs main_args(::GetModuleHandle(nullptr));
 #else

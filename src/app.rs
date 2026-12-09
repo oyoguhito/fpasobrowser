@@ -52,7 +52,27 @@ const DIRECT_NAVIGATION_REDRAW_SAMPLES: u8 = 16;
 // ordinary terminal path.  `PresentationFingerprint` suppresses transfers
 // when that sampled frame is unchanged.
 const SIXEL_LOADING_REDRAW_INTERVAL: Duration = Duration::from_millis(850);
-const INPUT_REDRAW_DELAY: Duration = Duration::from_millis(90);
+// CEF receives text on its UI queue and normally paints it on the next turn.
+// Keep a small delay so that turn can run, but do not make users wait a tenth
+// of a second after every key before the Kitty/half-block image is sampled.
+const INPUT_REDRAW_DELAY: Duration = Duration::from_millis(25);
+// A CEF text event can be acknowledged before the renderer has committed its
+// next paint. Sample promptly for a responsive terminal, then sample once
+// more after the renderer's ordinary paint turn. Without this follow-up a
+// first, unchanged screenshot was fingerprinted away and typed text appeared
+// only after an unrelated click caused another redraw.
+const INPUT_SETTLE_REDRAW_DELAY: Duration = Duration::from_millis(125);
+// Some input controls batch their visual update behind another browser task
+// (for example an autocomplete suggestion or an iframe-owned text field).
+// Keep one last, quiet sample after the normal paint turn. It is replaced by
+// the next keystroke and identical frames are fingerprinted, so this repairs
+// a stale terminal image without adding a visible transfer per key.
+const INPUT_FINAL_REDRAW_DELAY: Duration = Duration::from_millis(350);
+// A click can update an embedded, cross-origin frame without changing the
+// main frame's loading state. Keep one final low-frequency sample after the
+// normal click burst so a delayed page response is shown without asking the
+// user to click again.
+const CLICK_SETTLE_REDRAW_DELAY: Duration = Duration::from_millis(1_500);
 // The first sidecar screenshot can still contain the platform surface's white
 // clear colour immediately after a navigation.
 // Take a couple of inexpensive follow-up samples at startup: if that first
@@ -474,9 +494,25 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
             action_redraw_delay,
         );
     };
-    let schedule_input_redraw = |pending_redraw_at: &mut Option<Instant>| {
-        schedule_input_redraw_after(pending_redraw_at, input_redraw_delay);
-    };
+    let input_settle_redraw_delay =
+        (!frame_transport_is_expensive).then_some(INPUT_SETTLE_REDRAW_DELAY);
+    let input_final_redraw_delay =
+        (!frame_transport_is_expensive).then_some(INPUT_FINAL_REDRAW_DELAY);
+    let click_settle_redraw_delay =
+        (!frame_transport_is_expensive).then_some(CLICK_SETTLE_REDRAW_DELAY);
+    let schedule_input_redraw =
+        |pending_redraw_at: &mut Option<Instant>,
+         input_settle_redraw_at: &mut Option<Instant>,
+         input_final_redraw_at: &mut Option<Instant>| {
+            schedule_input_redraw_after(
+                pending_redraw_at,
+                input_settle_redraw_at,
+                input_final_redraw_at,
+                input_redraw_delay,
+                input_settle_redraw_delay,
+                input_final_redraw_delay,
+            );
+        };
     let mut state = PageState::new(url);
     let mut size = settled_initial_terminal_size(&terminal).await?;
     terminal.status(
@@ -527,6 +563,9 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
     }
     let mut needs_redraw = true;
     let mut pending_redraw_at: Option<Instant> = None;
+    let mut input_settle_redraw_at: Option<Instant> = None;
+    let mut input_final_redraw_at: Option<Instant> = None;
+    let mut click_settle_redraw_at: Option<Instant> = None;
     let mut redraw_burst_remaining = 0_u8;
     let mut input_mode = InputMode::Normal;
     let mut armed_modifiers = BrowserModifiers::default();
@@ -612,7 +651,21 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                 .await;
                 match redraw_result {
                     Ok(Ok(outcome)) => {
-                        if direct_navigation_redraws_remaining > 0 {
+                        if let Some(settle_deadline) = input_settle_redraw_at.take() {
+                            // The first post-input sample may already contain
+                            // the text. A second sample is intentionally
+                            // cheap when identical (the presentation
+                            // fingerprint suppresses a terminal transfer),
+                            // and captures a renderer paint that arrived just
+                            // after the first one.
+                            pending_redraw_at = Some(settle_deadline.max(Instant::now()));
+                        } else if let Some(final_deadline) = input_final_redraw_at.take() {
+                            // A few editable controls update after their
+                            // regular paint turn. This final pass is only
+                            // retained for the most recent key and changed
+                            // frames are the only ones sent to the terminal.
+                            pending_redraw_at = Some(final_deadline.max(Instant::now()));
+                        } else if direct_navigation_redraws_remaining > 0 {
                             direct_navigation_redraws_remaining -= 1;
                             loading_frame = loading_frame.wrapping_add(1);
                             pending_redraw_at =
@@ -625,6 +678,16 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             pending_redraw_at = Some(Instant::now() + loading_redraw_interval);
                         } else {
                             loading_frame = 0;
+                            // Keep the short click burst responsive first.
+                            // Its final member consumes this sample deadline,
+                            // giving an iframe or asynchronous button action
+                            // up to 1.5 seconds to paint even when the main
+                            // document never reports `loading`.
+                            if redraw_burst_remaining == 0 {
+                                if let Some(deadline) = click_settle_redraw_at.take() {
+                                    pending_redraw_at = Some(deadline.max(Instant::now()));
+                                }
+                            }
                         }
                     }
                     Ok(Err(error)) => {
@@ -726,6 +789,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         &browser_options,
                         size,
                         &state,
+                        zoom_percent,
                     )
                     .await
                     {
@@ -812,6 +876,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                                 &browser_options,
                                 size,
                                 &state,
+                                zoom_percent,
                             )
                             .await
                             {
@@ -911,6 +976,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             &browser_options,
                             size,
                             &state,
+                            zoom_percent,
                         )
                         .await
                         .is_ok();
@@ -1103,7 +1169,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         suppress_initial_input_key_until =
                             Some(Instant::now() + INPUT_MODE_KEY_SUPPRESS_WINDOW);
                         message = String::from(
-                            "input mode: no editable found; Tab/click then type, Esc normal",
+                            "input mode on; type to page, Tab moves focus, Esc browser controls",
                         );
                     }
                     Ok(Err(error)) => {
@@ -1128,10 +1194,14 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         needs_redraw = true;
                     }
                 }
-                terminal.status(size.rows, &message)?;
+                draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
                 terminal.flush()?;
                 if browser_connected {
-                    schedule_input_redraw(&mut pending_redraw_at);
+                    schedule_input_redraw(
+                        &mut pending_redraw_at,
+                        &mut input_settle_redraw_at,
+                        &mut input_final_redraw_at,
+                    );
                 }
             }
             Command::Escape => {
@@ -1431,8 +1501,14 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                     }
                 }
             }
-            Command::BrowserKey(key) => {
-                let modifiers = std::mem::take(&mut armed_modifiers);
+            command @ (Command::BrowserKey(_) | Command::BrowserShiftTab) => {
+                let (key, shift_tab) = match command {
+                    Command::BrowserKey(key) => (key, false),
+                    Command::BrowserShiftTab => ("Tab", true),
+                    _ => unreachable!("only browser keys reach this branch"),
+                };
+                let mut modifiers = std::mem::take(&mut armed_modifiers);
+                modifiers.shift = shift_tab;
                 let modifier_label = browser_modifier_label(modifiers);
                 show_working(&mut terminal, size, &format!("sending key {key}"))?;
                 diagnostics.record(format!("POST engine key {modifier_label}{key}"));
@@ -1450,16 +1526,36 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                     Ok(Ok(())) => {
                         diagnostics.record(format!("RECV engine key {modifier_label}{key} ok"));
                         suppress_initial_input_key_until = None;
-                        message = format!("sent key {modifier_label}{key}");
-                        terminal.status(size.rows, &message)?;
+                        message = if key == "Tab" {
+                            let direction = if modifiers.shift {
+                                "backward"
+                            } else {
+                                "forward"
+                            };
+                            format!(
+                                "page focus moved {direction}; cyan outline marks the target ({modifier_label}Tab)"
+                            )
+                        } else {
+                            format!("sent key {modifier_label}{key}")
+                        };
+                        draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
                         terminal.flush()?;
                         if key == "Enter" {
+                            // An Enter may navigate immediately. Do not let
+                            // a pending text-settle sample replace its
+                            // navigation redraw schedule.
+                            input_settle_redraw_at = None;
+                            input_final_redraw_at = None;
                             schedule_redraw_burst(
                                 &mut pending_redraw_at,
                                 &mut redraw_burst_remaining,
                             );
                         } else {
-                            schedule_input_redraw(&mut pending_redraw_at);
+                            schedule_input_redraw(
+                                &mut pending_redraw_at,
+                                &mut input_settle_redraw_at,
+                                &mut input_final_redraw_at,
+                            );
                         }
                     }
                     Ok(Err(error)) => {
@@ -1504,7 +1600,11 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         Ok(Ok(())) => {
                             diagnostics.record(format!("RECV engine key {modifier_label}{key} ok"));
                             message = format!("sent key {modifier_label}{key}");
-                            schedule_input_redraw(&mut pending_redraw_at);
+                            schedule_input_redraw(
+                                &mut pending_redraw_at,
+                                &mut input_settle_redraw_at,
+                                &mut input_final_redraw_at,
+                            );
                         }
                         Ok(Err(error)) => {
                             diagnostics.record(format!(
@@ -1569,11 +1669,21 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                     message = String::from("input mode: focused editable; type text, Esc normal");
                     terminal.status(size.rows, &message)?;
                     terminal.flush()?;
-                    schedule_input_redraw(&mut pending_redraw_at);
+                    schedule_input_redraw(
+                        &mut pending_redraw_at,
+                        &mut input_settle_redraw_at,
+                        &mut input_final_redraw_at,
+                    );
                     continue;
                 }
                 suppress_initial_input_key_until = None;
-                show_working(&mut terminal, size, "entering text")?;
+                draw_input_activity_status(
+                    &mut terminal,
+                    size,
+                    InputMode::BrowserInput,
+                    "sending key to page",
+                )?;
+                terminal.flush()?;
                 diagnostics.record(format!("POST engine text U+{:04X}", u32::from(c)));
                 let text_result = timeout(
                     Duration::from_millis(1_200),
@@ -1583,7 +1693,11 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                 match text_result {
                     Ok(Ok(())) => {
                         diagnostics.record(format!("RECV engine text U+{:04X} ok", u32::from(c)));
-                        message = format!("typed {c:?}; r redraw, Enter submit, Ctrl+Q quit");
+                        // Do not echo page text in terminal chrome: it can be
+                        // a password or other sensitive value. The durable
+                        // input badge instead confirms that Chromium accepted
+                        // the key while the next frame is being captured.
+                        message = String::from("key accepted; updating page");
                     }
                     Ok(Err(error)) => {
                         diagnostics.record(format!("RECV engine text error: {error}"));
@@ -1649,10 +1763,14 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         input_mode = InputMode::Normal;
                     }
                 }
-                terminal.status(size.rows, &message)?;
+                draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
                 terminal.flush()?;
                 if browser_connected {
-                    schedule_input_redraw(&mut pending_redraw_at);
+                    schedule_input_redraw(
+                        &mut pending_redraw_at,
+                        &mut input_settle_redraw_at,
+                        &mut input_final_redraw_at,
+                    );
                 } else {
                     needs_redraw = true;
                 }
@@ -1911,10 +2029,11 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         Ok(click_result) => match click_result {
                             Ok(outcome) => {
                                 diagnostics.record(format!(
-                                    "RECV engine click ok target={:?} active={:?} editable={} suggestion={} iframe={}",
+                                    "RECV engine click ok target={:?} active={:?} editable={} pending={} suggestion={} iframe={}",
                                     outcome.target_tag,
                                     outcome.active_tag,
                                     outcome.editable,
+                                    outcome.input_pending,
                                     outcome.suggestion,
                                     outcome.iframe,
                                 ));
@@ -1956,6 +2075,16 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                                     input_mode = InputMode::BrowserInput;
                                     message = format!(
                                         "clicked select field {column},{row}; Up/Down choose, Tab moves focus, Esc normal{focus_detail}{popup_detail}"
+                                    );
+                                } else if outcome.input_pending {
+                                    // CEF processes native mouse focus on its
+                                    // renderer queue. Keeping the terminal in
+                                    // input mode lets the next keystroke reach
+                                    // a clicked text control without blocking
+                                    // on an unsafe synchronous DOM query.
+                                    input_mode = InputMode::BrowserInput;
+                                    message = format!(
+                                        "clicked page {column},{row}; page input ready, type or press Esc for browser controls{focus_detail}{popup_detail}"
                                     );
                                 } else if outcome.suggestion {
                                     // ARIA search options normally leave the
@@ -2026,6 +2155,10 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             }
                         },
                     }
+                    draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
+                    terminal.flush()?;
+                    click_settle_redraw_at =
+                        click_settle_redraw_delay.map(|delay| Instant::now() + delay);
                     schedule_redraw_burst(&mut pending_redraw_at, &mut redraw_burst_remaining);
                 }
             }
@@ -2169,8 +2302,18 @@ fn schedule_redraw_burst_after(
     *burst_remaining = additional_frames;
 }
 
-fn schedule_input_redraw_after(pending_redraw_at: &mut Option<Instant>, delay: Duration) {
-    *pending_redraw_at = Some(Instant::now() + delay);
+fn schedule_input_redraw_after(
+    pending_redraw_at: &mut Option<Instant>,
+    input_settle_redraw_at: &mut Option<Instant>,
+    input_final_redraw_at: &mut Option<Instant>,
+    delay: Duration,
+    settle_delay: Option<Duration>,
+    final_delay: Option<Duration>,
+) {
+    let now = Instant::now();
+    *pending_redraw_at = Some(now + delay);
+    *input_settle_redraw_at = settle_delay.map(|delay| now + delay);
+    *input_final_redraw_at = final_delay.map(|delay| now + delay);
 }
 
 fn schedule_scroll_redraw(
@@ -2249,10 +2392,11 @@ async fn relaunch_browser_with_timeout(
     browser_options: &BrowserOptions,
     size: crate::render::RenderSize,
     state: &PageState,
+    zoom_percent: u16,
 ) -> Result<()> {
     timeout(
         RELAUNCH_TIMEOUT,
-        relaunch_browser(browser, browser_options, size, state),
+        relaunch_browser(browser, browser_options, size, state, zoom_percent),
     )
     .await
     .context("browser relaunch timed out")?
@@ -2260,12 +2404,17 @@ async fn relaunch_browser_with_timeout(
 
 async fn relaunch_browser(
     browser: &mut BrowserClient,
-    _browser_options: &BrowserOptions,
-    _size: crate::render::RenderSize,
-    _state: &PageState,
+    browser_options: &BrowserOptions,
+    size: crate::render::RenderSize,
+    state: &PageState,
+    zoom_percent: u16,
 ) -> Result<()> {
     let replacement =
-        BrowserClient::launch(_size, _browser_options.clone(), _state.url.clone()).await?;
+        BrowserClient::launch(size, browser_options.clone(), state.url.clone()).await?;
+    if let Err(error) = replacement.set_zoom(size, zoom_percent).await {
+        let _ = replacement.shutdown().await;
+        return Err(error).context("restore page zoom after browser relaunch");
+    }
     let previous = std::mem::replace(browser, replacement);
     previous.shutdown().await
 }
@@ -2439,10 +2588,7 @@ async fn redraw(
             &truncate_to_columns(&toolbar_text, usize::from(size.columns)),
         )?;
     }
-    terminal.status(
-        size.rows,
-        &truncate_to_columns(&status_message, usize::from(size.columns)),
-    )?;
+    draw_input_activity_status(terminal, size, options.input_mode, &status_message)?;
     if terminal.has_tab_strip() {
         terminal.status(
             tab_strip_row(size),
@@ -2672,6 +2818,9 @@ fn toolbar_text(
 
 fn browser_modifier_label(modifiers: BrowserModifiers) -> String {
     let mut labels = Vec::new();
+    if modifiers.shift {
+        labels.push("Shift");
+    }
     if modifiers.control {
         labels.push("Ctrl");
     }
@@ -2685,6 +2834,29 @@ fn browser_modifier_label(modifiers: BrowserModifiers) -> String {
         String::new()
     } else {
         format!("{}+", labels.join("+"))
+    }
+}
+
+fn input_activity_status(input_mode: InputMode, status: &str) -> String {
+    match input_mode {
+        InputMode::Normal => status.to_owned(),
+        InputMode::BrowserInput => format!("[INPUT ON] {status} | Esc: browser controls"),
+    }
+}
+
+fn draw_input_activity_status(
+    terminal: &mut Terminal,
+    size: crate::render::RenderSize,
+    input_mode: InputMode,
+    status: &str,
+) -> Result<()> {
+    let status = truncate_to_columns(
+        &input_activity_status(input_mode, status),
+        usize::from(size.columns),
+    );
+    match input_mode {
+        InputMode::Normal => terminal.status(size.rows, &status),
+        InputMode::BrowserInput => terminal.input_status(size.rows, &status),
     }
 }
 
@@ -2920,8 +3092,8 @@ fn draw_help_panel(terminal: &mut Terminal, size: crate::render::RenderSize) -> 
         "Tabs: {/}/Ctrl+Tab switch | v/V open browser for verification | f numbered link hints",
         "Diagnostics: d/D shows build, backend/transport, safe fpasoterm IPC state, and timeline; C copies a redacted issue report",
         "Tabs: click a visible label to switch; click its × to close (the final tab is kept)",
-        "Page: click page | wheel scroll | j/k or Up/Down scroll | Tab/Shift+Tab focus | Enter activate | f link hints",
-        "Input: i enters input mode; the page focus ring is used when available, otherwise cyan marks focus; Tab/Shift+Tab moves it; Esc blurs",
+        "Page: click page | wheel scroll | j/k or Up/Down scroll | Tab/Shift+Tab focus (cyan outline) | Enter activate | f link hints",
+        "Input: i or page click enables [INPUT ON]; the cyan activity row confirms page-key forwarding; Tab/Shift+Tab moves focus and marks it; Esc restores browser controls",
         "Status: [working] means Chromium is processing one request; q works in normal mode, Ctrl+Q works in every mode after it completes",
     ];
     let start = size.rows.saturating_sub(lines.len() as u16 + 1);
@@ -2940,17 +3112,18 @@ fn draw_help_panel(terminal: &mut Terminal, size: crate::render::RenderSize) -> 
 mod tests {
     use super::{
         active_tab_status, compose_activity_status, format_hover_status,
-        format_link_hint_activation, frame_debug_summary, loading_indicator, loading_redraw_delay,
-        normalize_primary_mouse_command, open_in_regular_browser, presentation_fingerprint,
-        redact_url_like_segments, schedule_scroll_redraw, should_clear_before_frame,
-        support_report, tab_strip_row, tab_strip_target, tab_strip_text, toolbar_command,
-        toolbar_row, toolbar_text, working_status, OperationTrace, TabStripAction,
+        format_link_hint_activation, frame_debug_summary, input_activity_status, loading_indicator,
+        loading_redraw_delay, normalize_primary_mouse_command, open_in_regular_browser,
+        presentation_fingerprint, redact_url_like_segments, schedule_input_redraw_after,
+        schedule_scroll_redraw, should_clear_before_frame, support_report, tab_strip_row,
+        tab_strip_target, tab_strip_text, toolbar_command, toolbar_row, toolbar_text,
+        working_status, OperationTrace, TabStripAction,
     };
     use crate::browser::{HoverOutcome, LinkHintOutcome, TabInfo};
     use crate::input::{BrowserModifier, BrowserModifiers, Command, InputMode};
     use crate::render::{BackendChoice, RenderSize, SelectedBackend};
     use image::{DynamicImage, Rgba, RgbaImage};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn hover_link_status_uses_the_destination_url() {
@@ -3089,6 +3262,27 @@ mod tests {
     }
 
     #[test]
+    fn input_redraw_samples_again_after_the_renderer_paint_turn() {
+        let mut immediate = None;
+        let mut settle = None;
+        let mut final_sample = None;
+
+        schedule_input_redraw_after(
+            &mut immediate,
+            &mut settle,
+            &mut final_sample,
+            Duration::from_millis(25),
+            Some(Duration::from_millis(125)),
+            Some(Duration::from_millis(350)),
+        );
+
+        let immediate = immediate.expect("immediate redraw");
+        let settle = settle.expect("settle redraw");
+        assert!(settle > immediate);
+        assert!(final_sample.expect("final redraw") > settle);
+    }
+
+    #[test]
     fn sixel_keeps_loading_polling_at_a_lower_frequency() {
         assert!(loading_redraw_delay(true) > loading_redraw_delay(false));
     }
@@ -3125,6 +3319,18 @@ mod tests {
         assert!(
             compose_activity_status(active, "help shown; click ? to hide", false, false, 0)
                 .starts_with("help shown;")
+        );
+    }
+
+    #[test]
+    fn browser_input_status_has_a_non_colour_focus_indicator() {
+        assert_eq!(
+            input_activity_status(InputMode::BrowserInput, "key accepted; updating page"),
+            "[INPUT ON] key accepted; updating page | Esc: browser controls"
+        );
+        assert_eq!(
+            input_activity_status(InputMode::Normal, "reloaded"),
+            "reloaded"
         );
     }
 
@@ -3231,6 +3437,7 @@ mod tests {
     #[test]
     fn toolbar_marks_armed_modifiers_and_maps_their_buttons() {
         let modifiers = BrowserModifiers {
+            shift: false,
             control: true,
             alt: false,
             meta: true,

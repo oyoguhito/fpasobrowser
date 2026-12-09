@@ -42,9 +42,12 @@ frame. The
 host intentionally uses CEF's windowless compositor rather than Chromium's
 separate `--headless` compositor: current Linux CEF builds can load a document
 in `--headless` mode without ever delivering `CefRenderHandler::OnPaint`.
-Use `--cache-path <absolute-directory>` to select an isolated Chromium profile;
-the Rust client uses a per-user persistent path unless `FPASOBROWSER_CEF_CACHE`
-overrides it.
+Use `--cache-path <absolute-directory>` to select an isolated Chromium profile.
+The Rust client treats `FPASOBROWSER_CEF_CACHE` (or its per-user default) as a
+cache *root* and creates one private `session-*` profile below it for each CEF
+host launch. This prevents a recovery host from colliding with a sidecar that
+is still closing after a disconnect. Expired session profiles are pruned on a
+later launch.
 
 ## Native-host protocol
 
@@ -60,7 +63,10 @@ line with tab-separated fields:
 The host starts with `0\tready\tv1\t<width>\t<height>`. It currently accepts
 `ping`, `screenshot`, `navigate`, `reload`, `back`, `forward`, `url`, `state`,
 `focus`, `blur`, `text`, `key`, `click`, `move`, `scroll`, `resize`, and
-`quit`. Coordinates and resize dimensions are passed as two tab-separated
+`quit`. `focus` and `click` acknowledge immediately: Chromium completes native
+focus dispatch asynchronously, and the Rust client enters its safe input-ready
+mode without a direct DOM query that can crash during mouse dispatch.
+Coordinates and resize dimensions are passed as two tab-separated
 integers. `text` is UTF-8 without tabs or line breaks. `key` accepts a CEF/DOM
 key name followed by an optional numeric modifier bitset (Ctrl=2, Alt=4,
 Meta=8); current named keys are Enter, Backspace, Tab, Delete, and arrow keys.
