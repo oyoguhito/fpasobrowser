@@ -82,7 +82,8 @@ fpasobrowser --backend sixel --sixel-cell-size 8x17 https://example.com/
 
 - `q`または`Ctrl+Q`: 終了
 - `g`: URL入力、`r`: reload、`b`/`[`と`F`/`]`: 戻る/進む
-- `i`: page input mode、`Esc`: normal modeへ戻る
+- `i`またはpage click: page input mode。cyanの`[INPUT ON]` activity rowがpage textを
+  echoせずkey forwarding中であることを示す。`Esc`: browser controlへ戻る
 - `j`/`k`または矢印: scroll、`Tab`/`Shift+Tab`: page focus移動、`Enter`: 実行
 - mouse click / move / wheelはChromiumへ転送
 - `d`: terminal diagnostics、`C`: redacted support reportをcopy

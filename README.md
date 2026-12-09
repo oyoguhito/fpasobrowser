@@ -87,7 +87,9 @@ does not implement the protocol, use `--backend half-block` instead.
 
 - `q` or `Ctrl+Q`: quit
 - `g`: enter a URL; `r`: reload; `b`/`[` and `F`/`]`: back/forward
-- `i`: page input mode; `Esc`: return to normal mode
+- `i` or a page click: page input mode; the cyan `[INPUT ON]` activity row
+  confirms that keys are being forwarded without echoing page text; `Esc`:
+  return to browser controls
 - `j`/`k` or arrows: scroll; `Tab`/`Shift+Tab`: move page focus; `Enter`:
   activate the focused element
 - Mouse: click, move, and wheel are forwarded to Chromium

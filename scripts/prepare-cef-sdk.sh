@@ -42,40 +42,70 @@ if [[ -d "$sdk_root" && -f "$provenance_path" ]] && \
   exit 0
 fi
 
-temporary_archive="$(mktemp "$cache_dir/.${archive_name}.XXXXXX")"
 temporary_checksum="$(mktemp "$cache_dir/.${archive_name}.sha1.XXXXXX")"
 temporary_root="$(mktemp -d "$cache_dir/.cef-sdk.XXXXXX")"
+temporary_archive=""
+remove_temporary_archive=0
 cleanup() {
-  rm -f -- "$temporary_archive" "$temporary_checksum"
+  [[ "$remove_temporary_archive" != "1" || -z "$temporary_archive" ]] || rm -f -- "$temporary_archive"
+  rm -f -- "$temporary_checksum"
   rm -rf -- "$temporary_root"
 }
 trap cleanup EXIT
 
-printf 'downloading CEF SDK %s (%s)\n' "$cef_version" "$platform" >&2
+printf 'downloading CEF SDK checksum %s (%s)\n' "$cef_version" "$platform" >&2
 # The CEF archive is several hundred MiB. GitHub-hosted runners occasionally
 # receive an HTTP/2 GOAWAY from the CDN partway through it, which curl 8
 # reports as exit 16 rather than one of its default retryable errors. Pin the
 # transfer to HTTP/1.1 and resume the temporary download on every retry. The
 # CDN may terminate a healthy transfer after only tens of MiB, so the archive
-# needs enough retries to complete a 650 MiB Linux SDK as a sequence of
-# verified-at-the-end ranges. The checksum below remains the authority before
-# an SDK can be installed.
-curl --fail --location --http1.1 \
-  --continue-at - --retry 40 --retry-all-errors --retry-delay 1 \
-  "$archive_url" --output "$temporary_archive"
+# needs enough retries to complete a large SDK as a sequence of verified-at-
+# the-end ranges. The checksum below remains the authority before an SDK can
+# be installed.
 curl --fail --location --http1.1 \
   --retry 5 --retry-all-errors --retry-delay 2 \
   "${archive_url}.sha1" --output "$temporary_checksum"
 
 expected_sha1="$(awk 'NF { print $1; exit }' "$temporary_checksum")"
+if [[ ! "$expected_sha1" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  echo "CEF SDK checksum is invalid for $archive_url" >&2
+  exit 1
+fi
+
+# An interrupted first build can leave a fully downloaded random temporary
+# archive behind after extraction was cancelled. Reuse it only after it passes
+# the newly downloaded official checksum; this avoids another multi-hundred-MB
+# download while preserving the same trust boundary as a fresh build.
+for candidate in "$cache_dir"/."$archive_name".*; do
+  [[ "$candidate" == *.sha1.* || ! -f "$candidate" ]] && continue
+  candidate_sha1="$(sha1sum "$candidate" | awk '{print $1}')"
+  if [[ "$candidate_sha1" == "$expected_sha1" ]]; then
+    temporary_archive="$candidate"
+    printf 'reusing verified interrupted CEF archive: %s\n' "$candidate" >&2
+    break
+  fi
+done
+
+if [[ -z "$temporary_archive" ]]; then
+  temporary_archive="$(mktemp "$cache_dir/.${archive_name}.XXXXXX")"
+  remove_temporary_archive=1
+  printf 'downloading CEF SDK %s (%s)\n' "$cef_version" "$platform" >&2
+  curl --fail --location --http1.1 \
+    --continue-at - --retry 40 --retry-all-errors --retry-delay 1 \
+    "$archive_url" --output "$temporary_archive"
+fi
+
+printf 'verifying CEF SDK SHA-1...\n' >&2
 actual_sha1="$(sha1sum "$temporary_archive" | awk '{print $1}')"
-if [[ ! "$expected_sha1" =~ ^[0-9a-fA-F]{40}$ ]] || [[ "$actual_sha1" != "$expected_sha1" ]]; then
+if [[ "$actual_sha1" != "$expected_sha1" ]]; then
   echo "CEF SDK SHA-1 verification failed for $archive_url" >&2
   exit 1
 fi
 
+printf 'extracting verified CEF SDK (this can take several minutes without progress output)...\n' >&2
 tar -xjf "$temporary_archive" -C "$temporary_root"
 extracted_root="$temporary_root/${archive_name%.tar.bz2}"
+printf 'validating extracted CEF SDK...\n' >&2
 for required in include libcef_dll Release LICENSE.txt CREDITS.html; do
   if [[ ! -e "$extracted_root/$required" ]]; then
     echo "CEF SDK is missing required path: $required" >&2

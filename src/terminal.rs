@@ -6,7 +6,7 @@ use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{DisableMouseCapture, EnableMouseCapture},
     execute, queue,
-    style::Print,
+    style::{Color, Print, ResetColor, SetBackgroundColor, SetForegroundColor},
     terminal::{
         self, disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
         LeaveAlternateScreen,
@@ -144,6 +144,26 @@ impl Terminal {
             MoveTo(0, row),
             Clear(ClearType::CurrentLine),
             Print(text)
+        )?;
+        Ok(())
+    }
+
+    /// Draw the durable input-mode indicator with both text and terminal
+    /// colours. The text remains meaningful in terminals that ignore colour
+    /// attributes, while the background makes it easy to spot beside a Kitty
+    /// or half-block browser frame.
+    pub fn input_status(&mut self, row: u16, text: &str) -> Result<()> {
+        if !self.has_activity() {
+            return Ok(());
+        }
+        queue!(
+            self.stdout,
+            MoveTo(0, row),
+            SetBackgroundColor(Color::DarkCyan),
+            SetForegroundColor(Color::White),
+            Clear(ClearType::CurrentLine),
+            Print(text),
+            ResetColor,
         )?;
         Ok(())
     }
