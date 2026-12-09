@@ -27,7 +27,10 @@ const DEFAULT_BROWSER_VIEWPORT_WIDTH: u32 = 960;
 const DEFAULT_BROWSER_VIEWPORT_HEIGHT: u32 = 540;
 const LOW_RESOURCE_BROWSER_VIEWPORT_WIDTH: u32 = 640;
 const LOW_RESOURCE_BROWSER_VIEWPORT_HEIGHT: u32 = 360;
-const MIN_BROWSER_ZOOM_PERCENT: u16 = 80;
+// fpasoterm's graphics titlebar exposes a 50% preset. Keep its visible label
+// truthful for the Chromium renderer as well as the previous terminal-browser
+// path. The viewport is still bounded by the host's 16k protocol limit.
+const MIN_BROWSER_ZOOM_PERCENT: u16 = 50;
 const MAX_BROWSER_ZOOM_PERCENT: u16 = 150;
 const PROTOCOL_VERSION: &str = "v1";
 const CEF_SESSION_CACHE_PREFIX: &str = "session-";
@@ -878,7 +881,8 @@ fn tab_label(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        cef_modifier_bits, create_cef_session_cache_path, focus_state, should_print_cef_stderr,
+        cef_modifier_bits, create_cef_session_cache_path, focus_state, scale_browser_viewport,
+        should_print_cef_stderr, BrowserViewport,
     };
     use crate::input::BrowserModifiers;
     use std::{
@@ -954,6 +958,23 @@ mod tests {
         assert!(should_print_cef_stderr(
             "*** stack smashing detected ***: terminated"
         ));
+    }
+
+    #[test]
+    fn fpasoterm_fifty_percent_preset_is_not_clamped() {
+        assert_eq!(
+            scale_browser_viewport(
+                BrowserViewport {
+                    width: 960,
+                    height: 540,
+                },
+                50,
+            ),
+            BrowserViewport {
+                width: 1920,
+                height: 1080,
+            }
+        );
     }
 
     #[test]
