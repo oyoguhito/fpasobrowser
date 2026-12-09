@@ -296,6 +296,15 @@ class HostApp final : public CefApp {
     // DRM/OpenGL device, such as RDP, containers and terminal multiplexers.
     command_line->AppendSwitchWithValue("use-gl", "angle");
     command_line->AppendSwitchWithValue("use-angle", "swiftshader");
+#if defined(__linux__)
+    // Chromium/CEF helper processes can otherwise abort with
+    // "stack smashing detected" after Chromium changes the stack canary in a
+    // forked process. This is the documented CEF Linux workaround for that
+    // helper-process lifecycle bug (CEF issue #3912). It leaves ordinary
+    // compiler stack protection enabled; it only prevents the incompatible
+    // per-fork canary reset in this embedded-process setup.
+    command_line->AppendSwitchWithValue("change-stack-guard-on-fork", "disable");
+#endif
   }
 
  private:
