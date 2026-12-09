@@ -173,6 +173,14 @@ fn key_command(key: KeyEvent, mode: InputMode) -> Result<Command> {
         let command = match key.code {
             KeyCode::Left => Command::Back,
             KeyCode::Right => Command::Forward,
+            // fpasoterm's graphics controls send these as the conventional
+            // terminal Alt key chords (`ESC -`, `ESC =`, and `ESC 0`).
+            // terminal-browser accepts the same chords, so recognize them
+            // here as well instead of treating them as an inert Escape plus
+            // printable character sequence.
+            KeyCode::Char('-') => Command::ZoomOut,
+            KeyCode::Char('=') | KeyCode::Char('+') => Command::ZoomIn,
+            KeyCode::Char('0') => Command::ZoomReset,
             _ => Command::None,
         };
         return Ok(command);
@@ -279,6 +287,29 @@ mod tests {
         assert_eq!(
             key_command(key(KeyCode::Down), InputMode::BrowserInput).expect("read key"),
             Command::BrowserKey("ArrowDown")
+        );
+    }
+
+    #[test]
+    fn alt_zoom_chords_match_fpasoterm_graphics_controls() {
+        let key = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::ALT,
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::NONE,
+        };
+
+        assert_eq!(
+            key_command(key(KeyCode::Char('-')), InputMode::Normal).expect("read key"),
+            Command::ZoomOut
+        );
+        assert_eq!(
+            key_command(key(KeyCode::Char('=')), InputMode::Normal).expect("read key"),
+            Command::ZoomIn
+        );
+        assert_eq!(
+            key_command(key(KeyCode::Char('0')), InputMode::Normal).expect("read key"),
+            Command::ZoomReset
         );
     }
 

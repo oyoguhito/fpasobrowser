@@ -592,6 +592,12 @@ class OffscreenClient final : public CefClient,
     if (!code_points || !browser_) {
       return false;
     }
+    // Text can be sent immediately after terminal focus mode is enabled,
+    // without a preceding native mouse click. Keep the OSR WebContents
+    // focused just as SendNamedKey does, then request a compositor pass after
+    // queuing the character events. This makes the next screenshot reflect
+    // text input instead of waiting for a subsequent click or hover event.
+    browser_->GetHost()->SetFocus(true);
     for (const auto code_point : *code_points) {
       const auto send_unit = [this](char16_t unit) {
         CefKeyEvent event = {};
@@ -610,6 +616,7 @@ class OffscreenClient final : public CefClient,
         send_unit(static_cast<char16_t>(0xdc00U + (supplementary & 0x3ffU)));
       }
     }
+    browser_->GetHost()->Invalidate(PET_VIEW);
     return true;
   }
 

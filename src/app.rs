@@ -62,6 +62,12 @@ const INPUT_REDRAW_DELAY: Duration = Duration::from_millis(25);
 // first, unchanged screenshot was fingerprinted away and typed text appeared
 // only after an unrelated click caused another redraw.
 const INPUT_SETTLE_REDRAW_DELAY: Duration = Duration::from_millis(125);
+// Some input controls batch their visual update behind another browser task
+// (for example an autocomplete suggestion or an iframe-owned text field).
+// Keep one last, quiet sample after the normal paint turn. It is replaced by
+// the next keystroke and identical frames are fingerprinted, so this repairs
+// a stale terminal image without adding a visible transfer per key.
+const INPUT_FINAL_REDRAW_DELAY: Duration = Duration::from_millis(350);
 // The first sidecar screenshot can still contain the platform surface's white
 // clear colour immediately after a navigation.
 // Take a couple of inexpensive follow-up samples at startup: if that first
@@ -485,13 +491,19 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
     };
     let input_settle_redraw_delay =
         (!frame_transport_is_expensive).then_some(INPUT_SETTLE_REDRAW_DELAY);
+    let input_final_redraw_delay =
+        (!frame_transport_is_expensive).then_some(INPUT_FINAL_REDRAW_DELAY);
     let schedule_input_redraw =
-        |pending_redraw_at: &mut Option<Instant>, input_settle_redraw_at: &mut Option<Instant>| {
+        |pending_redraw_at: &mut Option<Instant>,
+         input_settle_redraw_at: &mut Option<Instant>,
+         input_final_redraw_at: &mut Option<Instant>| {
             schedule_input_redraw_after(
                 pending_redraw_at,
                 input_settle_redraw_at,
+                input_final_redraw_at,
                 input_redraw_delay,
                 input_settle_redraw_delay,
+                input_final_redraw_delay,
             );
         };
     let mut state = PageState::new(url);
@@ -545,6 +557,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
     let mut needs_redraw = true;
     let mut pending_redraw_at: Option<Instant> = None;
     let mut input_settle_redraw_at: Option<Instant> = None;
+    let mut input_final_redraw_at: Option<Instant> = None;
     let mut redraw_burst_remaining = 0_u8;
     let mut input_mode = InputMode::Normal;
     let mut armed_modifiers = BrowserModifiers::default();
@@ -638,6 +651,12 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             // and captures a renderer paint that arrived just
                             // after the first one.
                             pending_redraw_at = Some(settle_deadline.max(Instant::now()));
+                        } else if let Some(final_deadline) = input_final_redraw_at.take() {
+                            // A few editable controls update after their
+                            // regular paint turn. This final pass is only
+                            // retained for the most recent key and changed
+                            // frames are the only ones sent to the terminal.
+                            pending_redraw_at = Some(final_deadline.max(Instant::now()));
                         } else if direct_navigation_redraws_remaining > 0 {
                             direct_navigation_redraws_remaining -= 1;
                             loading_frame = loading_frame.wrapping_add(1);
@@ -1157,7 +1176,11 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                 draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
                 terminal.flush()?;
                 if browser_connected {
-                    schedule_input_redraw(&mut pending_redraw_at, &mut input_settle_redraw_at);
+                    schedule_input_redraw(
+                        &mut pending_redraw_at,
+                        &mut input_settle_redraw_at,
+                        &mut input_final_redraw_at,
+                    );
                 }
             }
             Command::Escape => {
@@ -1501,6 +1524,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             // a pending text-settle sample replace its
                             // navigation redraw schedule.
                             input_settle_redraw_at = None;
+                            input_final_redraw_at = None;
                             schedule_redraw_burst(
                                 &mut pending_redraw_at,
                                 &mut redraw_burst_remaining,
@@ -1509,6 +1533,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             schedule_input_redraw(
                                 &mut pending_redraw_at,
                                 &mut input_settle_redraw_at,
+                                &mut input_final_redraw_at,
                             );
                         }
                     }
@@ -1557,6 +1582,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             schedule_input_redraw(
                                 &mut pending_redraw_at,
                                 &mut input_settle_redraw_at,
+                                &mut input_final_redraw_at,
                             );
                         }
                         Ok(Err(error)) => {
@@ -1622,7 +1648,11 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                     message = String::from("input mode: focused editable; type text, Esc normal");
                     terminal.status(size.rows, &message)?;
                     terminal.flush()?;
-                    schedule_input_redraw(&mut pending_redraw_at, &mut input_settle_redraw_at);
+                    schedule_input_redraw(
+                        &mut pending_redraw_at,
+                        &mut input_settle_redraw_at,
+                        &mut input_final_redraw_at,
+                    );
                     continue;
                 }
                 suppress_initial_input_key_until = None;
@@ -1715,7 +1745,11 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                 draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
                 terminal.flush()?;
                 if browser_connected {
-                    schedule_input_redraw(&mut pending_redraw_at, &mut input_settle_redraw_at);
+                    schedule_input_redraw(
+                        &mut pending_redraw_at,
+                        &mut input_settle_redraw_at,
+                        &mut input_final_redraw_at,
+                    );
                 } else {
                     needs_redraw = true;
                 }
@@ -2248,12 +2282,15 @@ fn schedule_redraw_burst_after(
 fn schedule_input_redraw_after(
     pending_redraw_at: &mut Option<Instant>,
     input_settle_redraw_at: &mut Option<Instant>,
+    input_final_redraw_at: &mut Option<Instant>,
     delay: Duration,
     settle_delay: Option<Duration>,
+    final_delay: Option<Duration>,
 ) {
     let now = Instant::now();
     *pending_redraw_at = Some(now + delay);
     *input_settle_redraw_at = settle_delay.map(|delay| now + delay);
+    *input_final_redraw_at = final_delay.map(|delay| now + delay);
 }
 
 fn schedule_scroll_redraw(
@@ -3199,15 +3236,21 @@ mod tests {
     fn input_redraw_samples_again_after_the_renderer_paint_turn() {
         let mut immediate = None;
         let mut settle = None;
+        let mut final_sample = None;
 
         schedule_input_redraw_after(
             &mut immediate,
             &mut settle,
+            &mut final_sample,
             Duration::from_millis(25),
             Some(Duration::from_millis(125)),
+            Some(Duration::from_millis(350)),
         );
 
-        assert!(settle.expect("settle redraw") > immediate.expect("immediate redraw"));
+        let immediate = immediate.expect("immediate redraw");
+        let settle = settle.expect("settle redraw");
+        assert!(settle > immediate);
+        assert!(final_sample.expect("final redraw") > settle);
     }
 
     #[test]

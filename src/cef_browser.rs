@@ -842,12 +842,24 @@ fn drain_stderr(stderr: ChildStderr, debug: bool) {
         .spawn(move || {
             let reader = BufReader::new(stderr);
             for line in reader.lines().map_while(Result::ok) {
-                if debug {
+                if debug && should_print_cef_stderr(&line) {
                     eprintln!("fpasobrowser CEF: {line}");
                 }
             }
         })
         .ok();
+}
+
+/// Chromium emits this advisory repeatedly when no usable GPU is available.
+/// CEF continues to render through its configured ANGLE/SwiftShader path, and
+/// opting into Chromium's alternative `--enable-unsafe-swiftshader` flag only
+/// to silence it would weaken the security posture for untrusted pages.
+///
+/// Keep other host stderr visible with `--debug`, especially crashes and
+/// protocol failures, while avoiding terminal-image corruption caused by this
+/// known, non-fatal line being written over a Kitty frame.
+fn should_print_cef_stderr(line: &str) -> bool {
+    !line.contains("Automatic fallback to software WebGL has been deprecated")
 }
 
 fn tab_label(url: &str) -> String {
@@ -865,7 +877,9 @@ fn tab_label(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cef_modifier_bits, create_cef_session_cache_path, focus_state};
+    use super::{
+        cef_modifier_bits, create_cef_session_cache_path, focus_state, should_print_cef_stderr,
+    };
     use crate::input::BrowserModifiers;
     use std::{
         env, fs,
@@ -930,6 +944,16 @@ mod tests {
             }),
             1
         );
+    }
+
+    #[test]
+    fn suppresses_only_the_known_nonfatal_software_webgl_advisory() {
+        assert!(!should_print_cef_stderr(
+            "Automatic fallback to software WebGL has been deprecated. Please use the --enable-unsafe-swiftshader flag to opt in to lower security guarantees for trusted content."
+        ));
+        assert!(should_print_cef_stderr(
+            "*** stack smashing detected ***: terminated"
+        ));
     }
 
     #[test]
