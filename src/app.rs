@@ -68,6 +68,11 @@ const INPUT_SETTLE_REDRAW_DELAY: Duration = Duration::from_millis(125);
 // the next keystroke and identical frames are fingerprinted, so this repairs
 // a stale terminal image without adding a visible transfer per key.
 const INPUT_FINAL_REDRAW_DELAY: Duration = Duration::from_millis(350);
+// A click can update an embedded, cross-origin frame without changing the
+// main frame's loading state. Keep one final low-frequency sample after the
+// normal click burst so a delayed page response is shown without asking the
+// user to click again.
+const CLICK_SETTLE_REDRAW_DELAY: Duration = Duration::from_millis(1_500);
 // The first sidecar screenshot can still contain the platform surface's white
 // clear colour immediately after a navigation.
 // Take a couple of inexpensive follow-up samples at startup: if that first
@@ -493,6 +498,8 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
         (!frame_transport_is_expensive).then_some(INPUT_SETTLE_REDRAW_DELAY);
     let input_final_redraw_delay =
         (!frame_transport_is_expensive).then_some(INPUT_FINAL_REDRAW_DELAY);
+    let click_settle_redraw_delay =
+        (!frame_transport_is_expensive).then_some(CLICK_SETTLE_REDRAW_DELAY);
     let schedule_input_redraw =
         |pending_redraw_at: &mut Option<Instant>,
          input_settle_redraw_at: &mut Option<Instant>,
@@ -558,6 +565,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
     let mut pending_redraw_at: Option<Instant> = None;
     let mut input_settle_redraw_at: Option<Instant> = None;
     let mut input_final_redraw_at: Option<Instant> = None;
+    let mut click_settle_redraw_at: Option<Instant> = None;
     let mut redraw_burst_remaining = 0_u8;
     let mut input_mode = InputMode::Normal;
     let mut armed_modifiers = BrowserModifiers::default();
@@ -670,6 +678,16 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             pending_redraw_at = Some(Instant::now() + loading_redraw_interval);
                         } else {
                             loading_frame = 0;
+                            // Keep the short click burst responsive first.
+                            // Its final member consumes this sample deadline,
+                            // giving an iframe or asynchronous button action
+                            // up to 1.5 seconds to paint even when the main
+                            // document never reports `loading`.
+                            if redraw_burst_remaining == 0 {
+                                if let Some(deadline) = click_settle_redraw_at.take() {
+                                    pending_redraw_at = Some(deadline.max(Instant::now()));
+                                }
+                            }
                         }
                     }
                     Ok(Err(error)) => {
@@ -771,6 +789,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                         &browser_options,
                         size,
                         &state,
+                        zoom_percent,
                     )
                     .await
                     {
@@ -857,6 +876,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                                 &browser_options,
                                 size,
                                 &state,
+                                zoom_percent,
                             )
                             .await
                             {
@@ -956,6 +976,7 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                             &browser_options,
                             size,
                             &state,
+                            zoom_percent,
                         )
                         .await
                         .is_ok();
@@ -2136,6 +2157,8 @@ async fn run_once(url: Url, backend_choice: BackendChoice, options: AppOptions) 
                     }
                     draw_input_activity_status(&mut terminal, size, input_mode, &message)?;
                     terminal.flush()?;
+                    click_settle_redraw_at =
+                        click_settle_redraw_delay.map(|delay| Instant::now() + delay);
                     schedule_redraw_burst(&mut pending_redraw_at, &mut redraw_burst_remaining);
                 }
             }
@@ -2369,10 +2392,11 @@ async fn relaunch_browser_with_timeout(
     browser_options: &BrowserOptions,
     size: crate::render::RenderSize,
     state: &PageState,
+    zoom_percent: u16,
 ) -> Result<()> {
     timeout(
         RELAUNCH_TIMEOUT,
-        relaunch_browser(browser, browser_options, size, state),
+        relaunch_browser(browser, browser_options, size, state, zoom_percent),
     )
     .await
     .context("browser relaunch timed out")?
@@ -2380,12 +2404,17 @@ async fn relaunch_browser_with_timeout(
 
 async fn relaunch_browser(
     browser: &mut BrowserClient,
-    _browser_options: &BrowserOptions,
-    _size: crate::render::RenderSize,
-    _state: &PageState,
+    browser_options: &BrowserOptions,
+    size: crate::render::RenderSize,
+    state: &PageState,
+    zoom_percent: u16,
 ) -> Result<()> {
     let replacement =
-        BrowserClient::launch(_size, _browser_options.clone(), _state.url.clone()).await?;
+        BrowserClient::launch(size, browser_options.clone(), state.url.clone()).await?;
+    if let Err(error) = replacement.set_zoom(size, zoom_percent).await {
+        let _ = replacement.shutdown().await;
+        return Err(error).context("restore page zoom after browser relaunch");
+    }
     let previous = std::mem::replace(browser, replacement);
     previous.shutdown().await
 }

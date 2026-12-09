@@ -862,7 +862,22 @@ fn drain_stderr(stderr: ChildStderr, debug: bool) {
 /// protocol failures, while avoiding terminal-image corruption caused by this
 /// known, non-fatal line being written over a Kitty frame.
 fn should_print_cef_stderr(line: &str) -> bool {
-    !line.contains("Automatic fallback to software WebGL has been deprecated")
+    const NON_FATAL_REMOTE_RENDERING_NOTICES: &[&str] = &[
+        // Chromium 154's WebGL fallback advisory. Do not enable its unsafe
+        // alternative merely to make this line disappear.
+        "Automatic fallback to software WebGL has been deprecated",
+        // WebGPU capability reduction while the software adapter is active.
+        "maxDynamicUniformBuffersPerPipelineLayout artificially reduced",
+        "maxDynamicStorageBuffersPerPipelineLayout artificially reduced",
+        // On-device model support is unrelated to normal web rendering. It
+        // has no GPU adapter in remote/container sessions and retries its
+        // optional model backend noisily.
+        "services/on_device_model/gpu_blocklist.cc",
+        "services/on_device_model/public/cpp/service_client.cc",
+    ];
+    !NON_FATAL_REMOTE_RENDERING_NOTICES
+        .iter()
+        .any(|notice| line.contains(notice))
 }
 
 fn tab_label(url: &str) -> String {
@@ -957,6 +972,22 @@ mod tests {
         ));
         assert!(should_print_cef_stderr(
             "*** stack smashing detected ***: terminated"
+        ));
+    }
+
+    #[test]
+    fn suppresses_only_remote_rendering_notices_from_debug_stderr() {
+        assert!(!should_print_cef_stderr(
+            "Warning: maxDynamicUniformBuffersPerPipelineLayout artificially reduced from 1000000 to 16"
+        ));
+        assert!(!should_print_cef_stderr(
+            "ERROR:services/on_device_model/gpu_blocklist.cc:120 Unable to get gpu adapter"
+        ));
+        assert!(!should_print_cef_stderr(
+            "ERROR:services/on_device_model/public/cpp/service_client.cc:37 Unexpected on device model service disconnect"
+        ));
+        assert!(should_print_cef_stderr(
+            "ERROR:gpu/command_buffer/service/gles2_cmd_decoder_passthrough.cc:1210 unexpected renderer failure"
         ));
     }
 
